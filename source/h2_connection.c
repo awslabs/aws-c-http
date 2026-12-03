@@ -851,6 +851,15 @@ static int s_encode_data_from_outgoing_streams(struct aws_h2_connection *connect
     if (aws_linked_list_empty(outgoing_streams_list)) {
         return AWS_OP_SUCCESS;
     }
+
+    if (connection->thread_data.outgoing_timestamp_ns == 0) {
+        /* transition from nothing to write -> something to write.
+         * Streams are added to outgoing_streams_list from several places, but none of them start the clock, so do it
+         * here. Without this, the first measurement would run from 0 (the clock's epoch). */
+        aws_channel_current_clock_time(
+            connection->base.channel_slot->channel, &connection->thread_data.outgoing_timestamp_ns);
+    }
+
     struct aws_linked_list *stalled_window_streams_list = &connection->thread_data.stalled_window_streams_list;
     struct aws_linked_list *waiting_streams_list = &connection->thread_data.waiting_streams_list;
 
@@ -951,6 +960,8 @@ done:
             connection->thread_data.outgoing_timestamp_ns,
             now_ns,
             &connection->thread_data.stats.pending_outgoing_stream_ms);
+        /* Stop the clock. Time with nothing to write isn't pending time. */
+        connection->thread_data.outgoing_timestamp_ns = 0;
     }
 
     return AWS_OP_SUCCESS;
@@ -2914,10 +2925,14 @@ static void s_gather_statistics(struct aws_channel_handler *handler, struct aws_
     }
 
     if (!aws_linked_list_empty(&connection->thread_data.outgoing_streams_list)) {
-        s_add_time_measurement_to_stats(
-            connection->thread_data.outgoing_timestamp_ns,
-            now_ns,
-            &connection->thread_data.stats.pending_outgoing_stream_ms);
+        /* A stream added since the last outgoing-frames task hasn't started the clock yet (timestamp is 0). Start it
+         * now rather than measuring from 0. */
+        if (connection->thread_data.outgoing_timestamp_ns != 0) {
+            s_add_time_measurement_to_stats(
+                connection->thread_data.outgoing_timestamp_ns,
+                now_ns,
+                &connection->thread_data.stats.pending_outgoing_stream_ms);
+        }
 
         connection->thread_data.outgoing_timestamp_ns = now_ns;
     }

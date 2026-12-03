@@ -6058,6 +6058,81 @@ TEST_CASE(h2_client_manual_data_write_read_broken) {
     return s_tester_clean_up();
 }
 
+/* Gathers the HTTP/2 connection's statistics the way the connection monitor does, and returns its pending
+ * outgoing time. */
+static uint64_t s_gather_h2_pending_outgoing_ms(void) {
+    struct aws_channel_handler *handler = &s_tester.connection->channel_handler;
+    struct aws_array_list stats_list;
+    aws_array_list_init_dynamic(&stats_list, s_tester.alloc, 1, sizeof(void *));
+    handler->vtable->gather_statistics(handler, &stats_list);
+    struct aws_crt_statistics_http2_channel *stats = NULL;
+    aws_array_list_get_at(&stats_list, &stats, 0);
+    uint64_t pending_outgoing_ms = stats->pending_outgoing_stream_ms;
+    aws_array_list_clean_up(&stats_list);
+    handler->vtable->reset_statistics(handler);
+    return pending_outgoing_ms;
+}
+
+/* A manual-write stream only has data to send between a write and the flush that follows. The time it reports as
+ * pending to send must cover that window, not the time since the clock's epoch (the connection never had data to
+ * send before the write). A bogus pending time makes the connection monitor see near-zero throughput and kill the
+ * connection on its first sample. */
+TEST_CASE(h2_client_manual_data_write_pending_outgoing_time) {
+
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    /* get connection preface and acks out of the way */
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *request = aws_http2_message_new_request(allocator);
+    ASSERT_NOT_NULL(request);
+
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "POST"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/"),
+    };
+    aws_http_message_add_header_array(request, request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+    struct client_stream_tester stream_tester;
+
+    struct client_stream_tester_options options = {
+        .request = request,
+        .connection = s_tester.connection,
+        .http2_manual_write = true,
+    };
+    ASSERT_SUCCESS(client_stream_tester_init(&stream_tester, s_tester.alloc, &options));
+    struct aws_http_stream *stream = stream_tester.stream;
+    ASSERT_NOT_NULL(stream);
+
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    s_gather_h2_pending_outgoing_ms();
+
+    /* Write and flush twice, sampling the statistics after each, so both the first sample and a later one are
+     * checked. The test runs in well under a minute; anything larger was measured from a stale timestamp. */
+    const uint64_t max_expected_ms = 60 * AWS_TIMESTAMP_MILLIS;
+    for (int i = 0; i < 2; ++i) {
+        struct aws_input_stream *data_stream =
+            aws_input_stream_new_tester(allocator, aws_byte_cursor_from_c_str("abcd"));
+        struct aws_http2_stream_write_data_options write = {
+            .data = data_stream,
+        };
+        ASSERT_SUCCESS(aws_http2_stream_write_data(stream, &write));
+        aws_input_stream_release(data_stream);
+        testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+        ASSERT_TRUE(s_gather_h2_pending_outgoing_ms() < max_expected_ms);
+    }
+
+    aws_http_message_release(request);
+
+    /* close the connection */
+    aws_http_connection_close(s_tester.connection);
+    client_stream_tester_clean_up(&stream_tester);
+
+    /* clean up */
+    return s_tester_clean_up();
+}
+
 TEST_CASE(h2_client_manual_data_write_not_enabled) {
 
     ASSERT_SUCCESS(s_tester_init(allocator, ctx));

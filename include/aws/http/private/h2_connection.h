@@ -136,7 +136,8 @@ struct aws_h2_connection {
         /* TODO: Consider adding stream monitor */
         struct aws_crt_statistics_http2_channel stats;
 
-        /* Timestamp when connection has data to send, which is when there is an active stream with body to send */
+        /* Timestamp when connection started having data to send, which is when there is an active stream with body to
+         * send. 0 while there is nothing to send. */
         uint64_t outgoing_timestamp_ns;
         /* Timestamp when connection has data to receive, which is when there is an active stream */
         uint64_t incoming_timestamp_ns;
