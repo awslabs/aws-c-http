@@ -764,6 +764,30 @@ static void s_add_time_measurement_to_stats(uint64_t start_ns, uint64_t end_ns, 
     }
 }
 
+/* Set stats.was_paused if there is a current stream but neither direction can move bytes until the application acts. */
+static void s_update_stats_was_paused(struct aws_h1_connection *connection) {
+    const struct aws_h1_stream *outgoing_stream = connection->thread_data.outgoing_stream;
+    const struct aws_h1_stream *incoming_stream = connection->thread_data.incoming_stream;
+    if (connection->thread_data.stats.was_paused || (!outgoing_stream && !incoming_stream)) {
+        /* Already set for this report, or no current stream, which the stream-id check covers */
+        return;
+    }
+
+    /* Can write: unless the encoder is waiting for the next chunk or manual write */
+    if (outgoing_stream && !aws_h1_encoder_is_waiting_for_chunks(&connection->thread_data.encoder) &&
+        !aws_h1_encoder_is_waiting_for_data_writes(&connection->thread_data.encoder)) {
+        return;
+    }
+
+    /* Can read: a client only expects data once its request is sent, and the read window must be open */
+    if (incoming_stream && incoming_stream->thread_data.stream_window > 0 &&
+        (connection->base.server_data || incoming_stream->thread_data.is_outgoing_message_done)) {
+        return;
+    }
+
+    connection->thread_data.stats.was_paused = true;
+}
+
 static void s_set_outgoing_stream_ptr(
     struct aws_h1_connection *connection,
     struct aws_h1_stream *next_outgoing_stream) {
@@ -804,6 +828,8 @@ static void s_set_incoming_stream_ptr(
     }
 
     connection->thread_data.incoming_stream = next_incoming_stream;
+    /* The next stream may start with a closed read window, or only a paused outgoing stream may be left */
+    s_update_stats_was_paused(connection);
 }
 
 /**
@@ -1108,6 +1134,8 @@ static void s_write_outgoing_stream(struct aws_h1_connection *connection, bool f
                 waiting_for_data_writes);
         }
         connection->thread_data.is_outgoing_stream_task_active = false;
+        /* Writing stopped: the outgoing stream waits for the application, or there is nothing left to send */
+        s_update_stats_was_paused(connection);
         return;
     }
 
@@ -1431,6 +1459,7 @@ static int s_decoder_on_body(const struct aws_byte_cursor *data, bool finished, 
                 AWS_LS_HTTP_STREAM,
                 "id=%p: Flow-control window has reached 0. No more data can be received until window is updated.",
                 (void *)&incoming_stream->base);
+            s_update_stats_was_paused(connection);
         }
     }
 
@@ -2285,6 +2314,8 @@ static void s_reset_statistics(struct aws_channel_handler *handler) {
     struct aws_h1_connection *connection = handler->impl;
 
     aws_crt_statistics_http1_channel_reset(&connection->thread_data.stats);
+    /* A pause that is still going on carries over to the next report */
+    s_update_stats_was_paused(connection);
 }
 
 static void s_pull_up_stats_timestamps(struct aws_h1_connection *connection) {
@@ -2321,9 +2352,8 @@ static void s_pull_up_stats_timestamps(struct aws_h1_connection *connection) {
 static void s_gather_statistics(struct aws_channel_handler *handler, struct aws_array_list *stats) {
     struct aws_h1_connection *connection = handler->impl;
 
-    /* TODO: Need update the way we calculate statistics, to account for user-controlled pauses.
-     * If user is adding chunks 1 by 1, there can naturally be a gap in the upload.
-     * If the user lets the stream-window go to zero, there can naturally be a gap in the download. */
+    /* Record the pending time up to now and the current stream ids. The connection monitor decides whether the
+     * interval is usable, from the stream ids and was_paused. */
     s_pull_up_stats_timestamps(connection);
 
     void *stats_base = &connection->thread_data.stats;

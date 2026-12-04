@@ -5994,6 +5994,316 @@ TEST_CASE(h2_client_manual_data_write_window_update_while_waiting_for_writes) {
     return s_tester_clean_up();
 }
 
+/* Gathers the connection's statistics the way the channel's statistics task does, then resets them. */
+static struct aws_crt_statistics_http2_channel s_gather_and_reset_h2_stats(void) {
+    struct aws_channel_handler *handler = &s_tester.connection->channel_handler;
+    struct aws_array_list stats_list;
+    aws_array_list_init_dynamic(&stats_list, s_tester.alloc, 1, sizeof(void *));
+    handler->vtable->gather_statistics(handler, &stats_list);
+    struct aws_crt_statistics_http2_channel *stats = NULL;
+    aws_array_list_get_at(&stats_list, &stats, 0);
+    struct aws_crt_statistics_http2_channel gathered = *stats;
+    aws_array_list_clean_up(&stats_list);
+    handler->vtable->reset_statistics(handler);
+    return gathered;
+}
+
+static struct aws_http_message *s_new_stats_test_request(struct aws_allocator *allocator, const char *method) {
+    struct aws_http_message *request = aws_http2_message_new_request(allocator);
+    struct aws_http_header request_headers_src[] = {
+        {
+            .name = AWS_BYTE_CUR_INIT_FROM_STRING_LITERAL(":method"),
+            .value = aws_byte_cursor_from_c_str(method),
+        },
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/"),
+    };
+    aws_http_message_add_header_array(request, request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+    return request;
+}
+
+static struct aws_http_stream *s_new_manual_write_stream(struct aws_http_message *request) {
+    struct aws_http_make_request_options request_options = {
+        .self_size = sizeof(request_options),
+        .request = request,
+        .http2_use_manual_data_writes = true,
+    };
+    struct aws_http_stream *stream = aws_http_connection_make_request(s_tester.connection, &request_options);
+    if (stream != NULL) {
+        aws_http_stream_activate(stream);
+    }
+    return stream;
+}
+
+static int s_stats_test_write(
+    struct aws_allocator *allocator,
+    struct aws_http_stream *stream,
+    const char *data,
+    bool end_stream) {
+    struct aws_byte_cursor data_cursor = aws_byte_cursor_from_c_str(data);
+    struct aws_input_stream *data_stream = aws_input_stream_new_from_cursor(allocator, &data_cursor);
+    struct aws_http2_stream_write_data_options write = {
+        .data = data_stream,
+        .end_stream = end_stream,
+    };
+    ASSERT_SUCCESS(aws_http2_stream_write_data(stream, &write));
+    aws_input_stream_release(data_stream);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    return AWS_OP_SUCCESS;
+}
+
+static int s_stats_test_peer_send_response(struct aws_allocator *allocator, uint32_t stream_id, bool end_stream) {
+    struct aws_http_header response_headers_src[] = {
+        DEFINE_HEADER(":status", "200"),
+    };
+    struct aws_http_headers *response_headers = aws_http_headers_new(allocator);
+    aws_http_headers_add_array(response_headers, response_headers_src, AWS_ARRAY_SIZE(response_headers_src));
+    struct aws_h2_frame *response_frame =
+        aws_h2_frame_new_headers(allocator, stream_id, response_headers, end_stream, 0, NULL);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, response_frame));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    aws_http_headers_release(response_headers);
+    return AWS_OP_SUCCESS;
+}
+
+/* A manual-write stream waiting for its next write is paused. Pending outgoing time only covers the time DATA was
+ * queued, not the time since the clock's epoch. */
+TEST_CASE(h2_client_stats_manual_write_paused) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *request = s_new_stats_test_request(allocator, "POST");
+    struct aws_http_stream *stream = s_new_manual_write_stream(request);
+    ASSERT_NOT_NULL(stream);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* The stream starts out waiting for writes */
+    struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+
+    /* It is still waiting at the reset, so the next report is paused too, though the stream stayed active */
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_inactive);
+    ASSERT_TRUE(stats.was_paused);
+
+    /* A write goes out, then the stream waits again */
+    const uint64_t max_expected_ms = 60 * AWS_TIMESTAMP_MILLIS;
+    ASSERT_SUCCESS(s_stats_test_write(allocator, stream, "abcd", false /*end_stream*/));
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+    ASSERT_TRUE(stats.pending_outgoing_stream_ms < max_expected_ms);
+
+    /* After END_STREAM the stream waits for the response with its window open, so it is not paused */
+    ASSERT_SUCCESS(s_stats_test_write(allocator, stream, "efgh", true /*end_stream*/));
+    stats = s_gather_and_reset_h2_stats();
+    /* The stream was waiting for writes earlier in this report */
+    ASSERT_TRUE(stats.was_paused);
+    ASSERT_TRUE(stats.pending_outgoing_stream_ms < max_expected_ms);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_inactive);
+    ASSERT_FALSE(stats.was_paused);
+
+    /* clean up */
+    aws_http_message_release(request);
+    aws_http_stream_release(stream);
+    aws_http_connection_close(s_tester.connection);
+    return s_tester_clean_up();
+}
+
+/* The connection is only paused when every active stream is paused */
+TEST_CASE(h2_client_stats_paused_only_when_all_streams_paused) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *post_request = s_new_stats_test_request(allocator, "POST");
+    struct aws_http_stream *manual_stream = s_new_manual_write_stream(post_request);
+    ASSERT_NOT_NULL(manual_stream);
+    struct aws_http_message *get_request = s_new_stats_test_request(allocator, "GET");
+    struct client_stream_tester get_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&get_tester, get_request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* The GET has sent END_STREAM and can receive, so the connection is not paused while it is active. The first
+     * report covers the time before the GET was activated, so skip it. */
+    s_gather_and_reset_h2_stats();
+    struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    /* Once the GET completes, only the paused manual-write stream is left */
+    ASSERT_SUCCESS(
+        s_stats_test_peer_send_response(allocator, aws_http_stream_get_id(get_tester.stream), true /*end_stream*/));
+    ASSERT_TRUE(get_tester.complete);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_inactive);
+    ASSERT_TRUE(stats.was_paused);
+
+    /* clean up */
+    client_stream_tester_clean_up(&get_tester);
+    aws_http_message_release(get_request);
+    aws_http_message_release(post_request);
+    aws_http_stream_release(manual_stream);
+    aws_http_connection_close(s_tester.connection);
+    return s_tester_clean_up();
+}
+
+/* A stream stalled on the peer's flow-control window is paused until a WINDOW_UPDATE lets it send */
+TEST_CASE(h2_client_stats_paused_by_peer_window) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    ASSERT_SUCCESS(s_send_connection_preface_with_small_stream_window(allocator));
+
+    struct aws_http_message *request = s_new_stats_test_request(allocator, "POST");
+    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_c_str("hello CRT!");
+    struct aws_input_stream *request_body = aws_input_stream_new_from_cursor(allocator, &body_cursor);
+    aws_http_message_set_body_stream(request, request_body);
+    struct client_stream_tester stream_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&stream_tester, request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    uint32_t stream_id = aws_http_stream_get_id(stream_tester.stream);
+
+    /* The body can't go out, and the stream is still stalled at the reset */
+    s_gather_and_reset_h2_stats();
+    struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+
+    /* The WINDOW_UPDATE lets the body go out with END_STREAM, and the stream then waits for the response */
+    ASSERT_SUCCESS(s_fake_peer_window_update_check(
+        allocator, stream_id, 256, "hello CRT!", 10, true /*end_stream*/, false /*skip_check_data*/));
+    /* The stall is still in this report */
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    ASSERT_SUCCESS(s_stats_test_peer_send_response(allocator, stream_id, true /*end_stream*/));
+    ASSERT_TRUE(stream_tester.complete);
+
+    /* clean up */
+    aws_input_stream_release(request_body);
+    aws_http_message_release(request);
+    client_stream_tester_clean_up(&stream_tester);
+    return s_tester_clean_up();
+}
+
+/* Streams without manual writes or manual windows are never paused: a POST with a body and a GET, through sending,
+ * receiving and completion */
+TEST_CASE(h2_client_stats_not_paused_without_manual_writes) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *post_request = s_new_stats_test_request(allocator, "POST");
+    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_c_str("hello CRT!");
+    struct aws_input_stream *request_body = aws_input_stream_new_from_cursor(allocator, &body_cursor);
+    aws_http_message_set_body_stream(post_request, request_body);
+    struct client_stream_tester post_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&post_tester, post_request));
+
+    struct aws_http_message *get_request = s_new_stats_test_request(allocator, "GET");
+    struct client_stream_tester get_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&get_tester, get_request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    uint32_t post_id = aws_http_stream_get_id(post_tester.stream);
+    uint32_t get_id = aws_http_stream_get_id(get_tester.stream);
+
+    /* Both requests are sent */
+    struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    /* Both responses are in progress */
+    ASSERT_SUCCESS(s_stats_test_peer_send_response(allocator, post_id, false /*end_stream*/));
+    ASSERT_SUCCESS(s_stats_test_peer_send_response(allocator, get_id, false /*end_stream*/));
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame_str(&s_tester.peer, post_id, "abc", false /*end_stream*/));
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame_str(&s_tester.peer, get_id, "abc", false /*end_stream*/));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    /* One stream completes, then the other */
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame_str(&s_tester.peer, post_id, "def", true /*end_stream*/));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(post_tester.complete);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame_str(&s_tester.peer, get_id, "def", true /*end_stream*/));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(get_tester.complete);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_inactive);
+    ASSERT_FALSE(stats.was_paused);
+
+    /* clean up */
+    client_stream_tester_clean_up(&post_tester);
+    client_stream_tester_clean_up(&get_tester);
+    aws_input_stream_release(request_body);
+    aws_http_message_release(post_request);
+    aws_http_message_release(get_request);
+    return s_tester_clean_up();
+}
+
+/* With manual window management, a stream whose read window reaches 0 is paused until the user updates the window */
+TEST_CASE(h2_client_stats_paused_by_stream_read_window) {
+    ASSERT_SUCCESS(s_manual_window_management_tester_init(
+        allocator, false /*conn*/, true /*stream*/, AWS_H2_INIT_WINDOW_SIZE, ctx));
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* Use a small initial window for new streams */
+    size_t window_size = 10;
+    struct aws_http2_setting settings_array[] = {
+        {.id = AWS_HTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = (uint32_t)window_size},
+    };
+    ASSERT_SUCCESS(aws_http2_connection_change_settings(
+        s_tester.connection, settings_array, AWS_ARRAY_SIZE(settings_array), NULL, NULL));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    /* fake peer acks the initial settings and the settings we just sent */
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, aws_h2_frame_new_settings(allocator, NULL, 0, true)));
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, aws_h2_frame_new_settings(allocator, NULL, 0, true)));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    struct aws_http_message *request = s_new_stats_test_request(allocator, "GET");
+    struct client_stream_tester stream_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&stream_tester, request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    uint32_t stream_id = aws_http_stream_get_id(stream_tester.stream);
+    ASSERT_SUCCESS(s_stats_test_peer_send_response(allocator, stream_id, false /*end_stream*/));
+
+    /* Waiting for the body with the window open is not paused */
+    s_gather_and_reset_h2_stats();
+    struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    /* The body fills the window */
+    struct aws_byte_buf body_buf;
+    ASSERT_SUCCESS(aws_byte_buf_init(&body_buf, allocator, window_size));
+    ASSERT_TRUE(aws_byte_buf_write_u8_n(&body_buf, (uint8_t)'a', window_size));
+    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_buf(&body_buf);
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame(&s_tester.peer, stream_id, body_cursor, false /*end_stream*/));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+
+    /* The user reopens the window. The window was still closed at the last reset, so this report is paused too. */
+    aws_http_stream_update_window(stream_tester.stream, window_size);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_TRUE(stats.was_paused);
+    stats = s_gather_and_reset_h2_stats();
+    ASSERT_FALSE(stats.was_paused);
+
+    ASSERT_SUCCESS(h2_fake_peer_send_data_frame(&s_tester.peer, stream_id, body_cursor, true /*end_stream*/));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(stream_tester.complete);
+
+    /* clean up */
+    aws_byte_buf_clean_up(&body_buf);
+    aws_http_message_release(request);
+    client_stream_tester_clean_up(&stream_tester);
+    return s_tester_clean_up();
+}
+
 static void s_http_stream_write_complete_fn(struct aws_http_stream *stream, int error_code, void *user_data) {
     (void)stream;
     int *ctx = (int *)user_data;
