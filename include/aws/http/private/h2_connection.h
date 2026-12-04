@@ -136,7 +136,9 @@ struct aws_h2_connection {
         /* TODO: Consider adding stream monitor */
         struct aws_crt_statistics_http2_channel stats;
 
-        /* Timestamp when connection has data to send, which is when there is an active stream with body to send */
+        /* Start of the current pending-outgoing measurement. Set by aws_h2_connection_push_outgoing_stream() when
+         * outgoing_streams_list goes from empty to non-empty, and moved forward at each gather. Only valid while the
+         * list is non-empty. */
         uint64_t outgoing_timestamp_ns;
         /* Timestamp when connection has data to receive, which is when there is an active stream */
         uint64_t incoming_timestamp_ns;
@@ -303,6 +305,11 @@ void aws_h2_connection_shutdown_due_to_write_err(struct aws_h2_connection *conne
  * Try to write outgoing frames, if the outgoing-frames-task isn't scheduled, run it immediately.
  */
 void aws_h2_try_write_outgoing_frames(struct aws_h2_connection *connection);
+
+/**
+ * Push a stream with DATA to send onto outgoing_streams_list. Starts the pending-outgoing clock if the list was empty.
+ */
+void aws_h2_connection_push_outgoing_stream(struct aws_h2_connection *connection, struct aws_h2_stream *stream);
 
 /* Helper to calculate the capped windows update delta */
 uint32_t aws_h2_calculate_cap_window_update_delta(int64_t current_window, uint64_t pending_update_size);

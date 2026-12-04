@@ -124,8 +124,12 @@ typedef void(
 struct aws_http_connection_monitoring_options {
 
     /**
-     * minimum required throughput of the connection.  Throughput is only measured against the interval of time where
-     * there is actual io to perform.  Read and write throughput are measured and checked independently of one another.
+     * Minimum required throughput of the connection, in bytes per second.
+     *
+     * Each sample, the bytes the socket read and wrote are divided by the time HTTP had IO pending in each direction,
+     * and the two rates are added. A sample is only checked if HTTP expected IO for all of it. A sample with a moment
+     * of no active stream, or of every stream paused by the application or flow control (waiting for chunks or manual
+     * writes, or a closed flow-control window), is skipped and resets the failure time.
      */
     uint64_t minimum_throughput_bytes_per_second;
 

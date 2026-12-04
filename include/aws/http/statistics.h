@@ -18,8 +18,13 @@ enum aws_crt_http_statistics_category {
 };
 
 /**
- * A statistics struct for http handlers.  Tracks the actual amount of time that incoming and outgoing requests are
- * waiting for their IO to complete.
+ * Statistics an HTTP/1.1 connection reports on each sample.
+ *
+ * The pending times are the time, within the sample interval, that the connection had a current stream in each
+ * direction. Byte counts are not tracked here: they come from the socket handler's statistics for the same interval.
+ * Their ratio reflects the connection's throughput only when HTTP expected IO for the whole interval, so the
+ * connection monitor checks an interval only if the same stream was current at both ends of it, in either direction,
+ * and was_paused is false.
  */
 struct aws_crt_statistics_http1_channel {
     aws_crt_statistics_category_t category;
@@ -29,8 +34,20 @@ struct aws_crt_statistics_http1_channel {
 
     uint32_t current_outgoing_stream_id;
     uint32_t current_incoming_stream_id;
+
+    /* True if during the time of report, there has ever been a current stream while neither direction could move
+     * bytes: waiting for chunks or manual writes, or blocked by a closed read window */
+    bool was_paused;
 };
 
+/**
+ * Statistics an HTTP/2 connection reports on each sample.
+ *
+ * The pending times are the time, within the sample interval, that the connection had DATA to send (outgoing) and
+ * active streams (incoming). As with HTTP/1.1, byte counts come from the socket handler's statistics. The connection
+ * monitor checks an interval only if was_inactive and was_paused are both false, so that a gap does not make a
+ * healthy connection look slow.
+ */
 struct aws_crt_statistics_http2_channel {
     aws_crt_statistics_category_t category;
 
@@ -39,6 +56,10 @@ struct aws_crt_statistics_http2_channel {
 
     /* True if during the time of report, there has ever been no active streams on the connection */
     bool was_inactive;
+
+    /* True if during the time of report, there has ever been active streams that were all paused: waiting for
+     * manual writes, or blocked by a closed flow-control window */
+    bool was_paused;
 };
 
 AWS_EXTERN_C_BEGIN
