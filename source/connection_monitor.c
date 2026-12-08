@@ -131,12 +131,12 @@ static void s_process_statistics(
      * The pending times are HTTP's view of when IO was expected, while the byte counts come from the socket for the
      * whole interval. They only describe the same span when there was no gap, so check throughput only if some stream
      * was expected to move bytes for the whole interval: no moment without an active stream, and no moment when every
-     * stream was paused by the application or flow control.
+     * stream was paused by the application.
      */
     bool check_throughput = false;
     if (h2) {
         /* For HTTP/2, check throughput only if there always has any active stream on the connection, and the active
-         * streams were never all paused by the application or flow control */
+         * streams were never all paused by the application */
         check_throughput = !h2_was_inactive && !h2_was_paused;
     } else {
         /* For HTTP/1, check throughput only if at least one stream exists and was observed in that role previously,

@@ -6148,8 +6148,9 @@ TEST_CASE(h2_client_stats_paused_only_when_all_streams_paused) {
     return s_tester_clean_up();
 }
 
-/* A stream stalled on the peer's flow-control window is paused until a WINDOW_UPDATE lets it send */
-TEST_CASE(h2_client_stats_paused_by_peer_window) {
+/* A stream stalled on the peer's flow-control window is not paused, so a peer that stops sending WINDOW_UPDATE is still
+ * checked */
+TEST_CASE(h2_client_stats_not_paused_by_peer_window) {
     ASSERT_SUCCESS(s_tester_init(allocator, ctx));
     ASSERT_SUCCESS(s_send_connection_preface_with_small_stream_window(allocator));
 
@@ -6162,17 +6163,15 @@ TEST_CASE(h2_client_stats_paused_by_peer_window) {
     testing_channel_drain_queued_tasks(&s_tester.testing_channel);
     uint32_t stream_id = aws_http_stream_get_id(stream_tester.stream);
 
-    /* The body can't go out, and the stream is still stalled at the reset */
+    /* The body can't go out. The stream stays active and is not paused, through the stall and across the reset. */
     s_gather_and_reset_h2_stats();
     struct aws_crt_statistics_http2_channel stats = s_gather_and_reset_h2_stats();
-    ASSERT_TRUE(stats.was_paused);
+    ASSERT_FALSE(stats.was_inactive);
+    ASSERT_FALSE(stats.was_paused);
 
     /* The WINDOW_UPDATE lets the body go out with END_STREAM, and the stream then waits for the response */
     ASSERT_SUCCESS(s_fake_peer_window_update_check(
         allocator, stream_id, 256, "hello CRT!", 10, true /*end_stream*/, false /*skip_check_data*/));
-    /* The stall is still in this report */
-    stats = s_gather_and_reset_h2_stats();
-    ASSERT_TRUE(stats.was_paused);
     stats = s_gather_and_reset_h2_stats();
     ASSERT_FALSE(stats.was_paused);
 

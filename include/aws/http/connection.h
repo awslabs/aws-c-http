@@ -128,8 +128,9 @@ struct aws_http_connection_monitoring_options {
      *
      * Each sample, the bytes the socket read and wrote are divided by the time HTTP had IO pending in each direction,
      * and the two rates are added. A sample is only checked if HTTP expected IO for all of it. A sample with a moment
-     * of no active stream, or of every stream paused by the application or flow control (waiting for chunks or manual
-     * writes, or a closed flow-control window), is skipped and resets the failure time.
+     * of no active stream, or of every stream paused by the application (waiting for chunks or manual writes, or with
+     * a read window left closed), is skipped and resets the failure time. A stall on the peer's HTTP/2 flow-control
+     * window is not a pause and is checked.
      */
     uint64_t minimum_throughput_bytes_per_second;
 

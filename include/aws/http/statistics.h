@@ -57,8 +57,9 @@ struct aws_crt_statistics_http2_channel {
     /* True if during the time of report, there has ever been no active streams on the connection */
     bool was_inactive;
 
-    /* True if during the time of report, there has ever been active streams that were all paused: waiting for
-     * manual writes, or blocked by a closed flow-control window */
+    /* True if during the time of report, there has ever been active streams that were all paused by the application:
+     * waiting for manual writes, or with a read window left closed. A stall on the peer's flow-control window is not a
+     * pause. */
     bool was_paused;
 };
 

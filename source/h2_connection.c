@@ -243,15 +243,15 @@ void aws_h2_connection_push_outgoing_stream(struct aws_h2_connection *connection
     aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
 }
 
-/* A stream is paused when it can't move bytes until the application or the peer acts. */
+/* A stream is paused when it can't move bytes until the application acts. A stall on the peer's flow-control window is
+ * not a pause: a peer that never sends WINDOW_UPDATE looks the same as a dead connection. */
 static bool s_stream_is_paused(const struct aws_h2_connection *connection, const struct aws_h2_stream *stream) {
     if (stream->thread_data.state == AWS_H2_STREAM_STATE_HALF_CLOSED_LOCAL) {
-        /* Done sending, waiting for data: paused while our flow-control window is closed. */
+        /* Done sending, waiting for data: paused while our read window is closed. */
         return stream->thread_data.window_size_self <= 0 || connection->thread_data.window_size_self == 0;
     }
-    /* Still sending: paused while waiting for manual writes or for the peer's flow-control window. */
-    return stream->thread_data.waiting_for_writes || stream->thread_data.peer_window_stalled ||
-           connection->thread_data.window_size_peer <= AWS_H2_MIN_WINDOW_SIZE;
+    /* Still sending: paused while waiting for manual writes. */
+    return stream->thread_data.waiting_for_writes;
 }
 
 /* Set stats.was_paused if there are active streams and all of them are paused. */
@@ -989,7 +989,7 @@ done:
             &connection->thread_data.stats.pending_outgoing_stream_ms);
     }
 
-    /* Streams may have started waiting for writes or for the peer's window, or the connection window may be used up */
+    /* Streams may have started waiting for manual writes */
     s_update_stats_was_paused(connection);
 
     return AWS_OP_SUCCESS;
