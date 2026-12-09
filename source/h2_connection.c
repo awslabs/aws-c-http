@@ -1531,6 +1531,18 @@ static struct aws_h2err s_decoder_on_settings(
                             "window to exceed the maximum size");
                         goto error;
                     }
+                    if (stream->thread_data.peer_window_stalled &&
+                        stream->thread_data.window_size_peer > AWS_H2_MIN_WINDOW_SIZE) {
+                        stream->thread_data.peer_window_stalled = false;
+                        AWS_H2_STREAM_LOGF(
+                            DEBUG,
+                            stream,
+                            "Peer stream's flow-control window is resumed by SETTINGS to %" PRId32
+                            ". Stream will resume sending data.",
+                            stream->thread_data.window_size_peer);
+                        aws_linked_list_remove(&stream->node);
+                        aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+                    }
                 }
             } break;
             case AWS_HTTP2_SETTINGS_MAX_FRAME_SIZE: {
