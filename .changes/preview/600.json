@@ -1,7 +1,5 @@
 {
   "pr": 600,
   "type": "fix",
-  "summary": "Fix HTTP/2 uploads hanging when the server raises SETTINGS_INITIAL_WINDOW_SIZE while a stream is stalled on flow control.",
-  "url": "https://github.com/awslabs/aws-c-http/pull/600",
-  "notes": "A stream stops sending DATA when the server's flow-control window for it drops to 256 bytes or less. This happens, for example, when a large upload on a new connection uses up the default 65535-byte window before the server's SETTINGS arrive. If those SETTINGS then raised the initial window size, the stream's window grew, but the stream stayed stalled. A later WINDOW_UPDATE didn't resume it either, so the request hung with no error and kept holding a concurrent-stream slot. Now, when SETTINGS raise a stalled stream's window above 256 bytes, the stream resumes sending DATA."
+  "summary": "Resume an HTTP/2 stream stalled on the peer's flow-control window (256 bytes or less) when the peer's SETTINGS_INITIAL_WINDOW_SIZE raises it; previously the stream never sent again and the request hung with no error."
 }
