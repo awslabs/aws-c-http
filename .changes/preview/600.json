@@ -1,5 +1,0 @@
-{
-  "pr": 600,
-  "type": "fix",
-  "summary": "Resume an HTTP/2 stream stalled on the peer's flow-control window (256 bytes or less) when the peer's SETTINGS_INITIAL_WINDOW_SIZE raises it; previously the stream never sent again and the request hung with no error."
-}
