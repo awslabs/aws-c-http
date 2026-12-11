@@ -230,9 +230,45 @@ static void s_release_stream_and_connection_lock(struct aws_h2_stream *stream, s
 static void s_add_time_measurement_to_stats(uint64_t start_ns, uint64_t end_ns, uint64_t *output_ms) {
     if (end_ns > start_ns) {
         *output_ms += aws_timestamp_convert(end_ns - start_ns, AWS_TIMESTAMP_NANOS, AWS_TIMESTAMP_MILLIS, NULL);
-    } else {
-        *output_ms = 0;
     }
+}
+
+void aws_h2_connection_push_outgoing_stream(struct aws_h2_connection *connection, struct aws_h2_stream *stream) {
+    AWS_PRECONDITION(aws_channel_thread_is_callers_thread(connection->base.channel_slot->channel));
+    if (aws_linked_list_empty(&connection->thread_data.outgoing_streams_list)) {
+        /* transition from nothing to write -> something to write */
+        aws_channel_current_clock_time(
+            connection->base.channel_slot->channel, &connection->thread_data.outgoing_timestamp_ns);
+    }
+    aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+}
+
+/* A stream is paused when it can't move bytes until the application acts. A stall on the peer's flow-control window is
+ * not a pause: a peer that never sends WINDOW_UPDATE looks the same as a dead connection. */
+static bool s_stream_is_paused(const struct aws_h2_connection *connection, const struct aws_h2_stream *stream) {
+    if (stream->thread_data.state == AWS_H2_STREAM_STATE_HALF_CLOSED_LOCAL) {
+        /* Done sending, waiting for data: paused while our read window is closed. */
+        return stream->thread_data.window_size_self <= 0 || connection->thread_data.window_size_self == 0;
+    }
+    /* Still sending: paused while waiting for manual writes. */
+    return stream->thread_data.waiting_for_writes;
+}
+
+/* Set stats.was_paused if there are active streams and all of them are paused. */
+static void s_update_stats_was_paused(struct aws_h2_connection *connection) {
+    if (connection->thread_data.stats.was_paused ||
+        aws_hash_table_get_entry_count(&connection->thread_data.active_streams_map) == 0) {
+        /* Already set for this report, or no active streams, which is was_inactive's case */
+        return;
+    }
+    for (struct aws_hash_iter iter = aws_hash_iter_begin(&connection->thread_data.active_streams_map);
+         !aws_hash_iter_done(&iter);
+         aws_hash_iter_next(&iter)) {
+        if (!s_stream_is_paused(connection, iter.element.value)) {
+            return;
+        }
+    }
+    connection->thread_data.stats.was_paused = true;
 }
 
 /**
@@ -953,6 +989,9 @@ done:
             &connection->thread_data.stats.pending_outgoing_stream_ms);
     }
 
+    /* Streams may have started waiting for manual writes */
+    s_update_stats_was_paused(connection);
+
     return AWS_OP_SUCCESS;
 }
 
@@ -1348,6 +1387,11 @@ struct aws_h2err s_decoder_on_data_begin(
         return aws_h2err_from_last_error();
     }
 
+    /* Only scan when the data closed one of our flow-control windows */
+    if (connection->thread_data.window_size_self == 0 || (stream && stream->thread_data.window_size_self <= 0)) {
+        s_update_stats_was_paused(connection);
+    }
+
     return AWS_H2ERR_SUCCESS;
 }
 
@@ -1713,7 +1757,7 @@ static struct aws_h2err s_decoder_on_window_update(uint32_t stream_id, uint32_t 
                     " Stream will resume sending data.",
                     stream->thread_data.window_size_peer);
                 aws_linked_list_remove(&stream->node);
-                aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+                aws_h2_connection_push_outgoing_stream(connection, stream);
             }
         }
     }
@@ -1898,10 +1942,21 @@ static void s_stream_complete(struct aws_h2_connection *connection, struct aws_h
 
     /* Remove stream from active_streams_map and outgoing_stream_list (if it was in them at all) */
     aws_hash_table_remove(&connection->thread_data.active_streams_map, (void *)(size_t)stream->base.id, NULL, NULL);
+    bool had_data_to_send = !aws_linked_list_empty(&connection->thread_data.outgoing_streams_list);
     if (stream->node.next) {
         aws_linked_list_remove(&stream->node);
     }
     stream->thread_data.peer_window_stalled = false;
+
+    if (had_data_to_send && aws_linked_list_empty(&connection->thread_data.outgoing_streams_list)) {
+        /* This stream was the last one with DATA to send: transition from something to write -> nothing to write */
+        uint64_t now_ns = 0;
+        aws_channel_current_clock_time(connection->base.channel_slot->channel, &now_ns);
+        s_add_time_measurement_to_stats(
+            connection->thread_data.outgoing_timestamp_ns,
+            now_ns,
+            &connection->thread_data.stats.pending_outgoing_stream_ms);
+    }
 
     if (aws_hash_table_get_entry_count(&connection->thread_data.active_streams_map) == 0 &&
         connection->thread_data.incoming_timestamp_ns != 0) {
@@ -1915,6 +1970,8 @@ static void s_stream_complete(struct aws_h2_connection *connection, struct aws_h
         connection->thread_data.stats.was_inactive = true;
         connection->thread_data.incoming_timestamp_ns = 0;
     }
+    /* The remaining streams may all be paused */
+    s_update_stats_was_paused(connection);
 
     aws_h2_stream_complete(stream, error_code);
 
@@ -2028,11 +2085,13 @@ static void s_move_stream_to_thread(
             aws_linked_list_push_back(&connection->thread_data.waiting_streams_list, &stream->node);
             break;
         case AWS_H2_STREAM_BODY_STATE_ONGOING:
-            aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+            aws_h2_connection_push_outgoing_stream(connection, stream);
             break;
         default:
             break;
     }
+    /* The new stream may start out waiting for manual writes */
+    s_update_stats_was_paused(connection);
     return;
 error:
     /* If the stream got into any datastructures, s_stream_complete() will remove it */
@@ -2909,6 +2968,8 @@ static void s_reset_statistics(struct aws_channel_handler *handler) {
         /* Check the current state */
         connection->thread_data.stats.was_inactive = true;
     }
+    /* A pause that is still going on carries over to the next report */
+    s_update_stats_was_paused(connection);
     return;
 }
 
@@ -2917,9 +2978,8 @@ static void s_gather_statistics(struct aws_channel_handler *handler, struct aws_
     struct aws_h2_connection *connection = handler->impl;
     AWS_PRECONDITION(aws_channel_thread_is_callers_thread(connection->base.channel_slot->channel));
 
-    /* TODO: Need update the way we calculate statistics, to account for user-controlled pauses.
-     * If user is adding chunks 1 by 1, there can naturally be a gap in the upload.
-     * If the user lets the stream-window go to zero, there can naturally be a gap in the download. */
+    /* Record the pending time up to now. The connection monitor decides whether the interval is usable, from
+     * was_inactive and was_paused. */
     uint64_t now_ns = 0;
     if (aws_channel_current_clock_time(connection->base.channel_slot->channel, &now_ns)) {
         return;

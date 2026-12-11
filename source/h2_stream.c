@@ -424,7 +424,7 @@ static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void 
     if (stream->thread_data.waiting_for_writes && !aws_linked_list_empty(&pending_writes)) {
         /* Got more to write, move the stream back to outgoing list */
         aws_linked_list_remove(&stream->node);
-        aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+        aws_h2_connection_push_outgoing_stream(connection, stream);
         stream->thread_data.waiting_for_writes = false;
     }
     /* move any pending writes to the outgoing write queue */
