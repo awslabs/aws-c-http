@@ -7,6 +7,10 @@ on:
         description: 'Compute and summarize the bump/version but do not commit, tag, or publish anything.'
         required: false
         default: 'false'
+      freeze-changelog:
+        description: 'Move every release outside the minor line being released from CHANGELOG.md into .changes/.'
+        required: false
+        default: 'false'
 
 concurrency:
   group: ${{ github.workflow }}
@@ -42,3 +46,4 @@ jobs:
         with:
           lib-name: ${{ env.PACKAGE_NAME }}
           dry-run: ${{ inputs.dry-run }}
+          freeze-changelog: ${{ inputs.freeze-changelog }}
