@@ -1,0 +1,5 @@
+{
+  "pr": 604,
+  "type": "fix",
+  "summary": "Fixed an HTTP/2 client issue where, after the server sent GOAWAY, some in-flight requests the server would not process were left waiting until the connection closed. These requests now fail right away with `AWS_ERROR_HTTP_GOAWAY_RECEIVED`, so they can be retried on a new connection."
+}
