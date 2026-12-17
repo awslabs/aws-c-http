@@ -3439,6 +3439,61 @@ TEST_CASE(h2_client_conn_receive_goaway) {
     return s_tester_clean_up();
 }
 
+/* Test client completes every stream above GOAWAY last-stream-id when many streams are active */
+TEST_CASE(h2_client_conn_receive_goaway_many_streams) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+
+    /* get connection preface and acks out of the way */
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    /* enough streams for the active streams map to grow and have colliding entries */
+    enum { NUM_STREAMS = 100 };
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "GET"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/a.txt"),
+    };
+    struct aws_http_message *requests[NUM_STREAMS];
+    struct client_stream_tester stream_testers[NUM_STREAMS];
+    for (size_t i = 0; i < NUM_STREAMS; ++i) {
+        requests[i] = aws_http2_message_new_request(allocator);
+        aws_http_message_add_header_array(requests[i], request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+        ASSERT_SUCCESS(s_stream_tester_init(&stream_testers[i], requests[i]));
+    }
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* fake peer send a GOAWAY frame indicating only the first request will be processed */
+    uint32_t last_stream_id = aws_http_stream_get_id(stream_testers[0].stream);
+    struct aws_byte_cursor debug_info;
+    AWS_ZERO_STRUCT(debug_info);
+    struct aws_h2_frame *peer_frame =
+        aws_h2_frame_new_goaway(allocator, last_stream_id, AWS_HTTP2_ERR_NO_ERROR, debug_info);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, peer_frame));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* validate the first request is still open and every other request finished with GOAWAY_RECEIVED */
+    ASSERT_TRUE(aws_http_connection_is_open(s_tester.connection));
+    ASSERT_FALSE(stream_testers[0].complete);
+    for (size_t i = 1; i < NUM_STREAMS; ++i) {
+        ASSERT_TRUE(stream_testers[i].complete);
+        ASSERT_INT_EQUALS(AWS_ERROR_HTTP_GOAWAY_RECEIVED, stream_testers[i].on_complete_error_code);
+    }
+
+    /* shutdown channel */
+    aws_channel_shutdown(s_tester.testing_channel.channel, AWS_ERROR_SUCCESS);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(testing_channel_is_shutdown_completed(&s_tester.testing_channel));
+
+    /* clean up */
+    for (size_t i = 0; i < NUM_STREAMS; ++i) {
+        client_stream_tester_clean_up(&stream_testers[i]);
+        aws_http_message_release(requests[i]);
+    }
+    return s_tester_clean_up();
+}
+
 /* Test client receives the GOAWAY frame with the debug data correctly */
 TEST_CASE(h2_client_conn_receive_goaway_debug_data) {
     ASSERT_SUCCESS(s_tester_init(allocator, ctx));

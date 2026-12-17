@@ -1760,14 +1760,16 @@ struct aws_h2err s_decoder_on_goaway(
     struct aws_hash_iter stream_iter = aws_hash_iter_begin(&connection->thread_data.active_streams_map);
     while (!aws_hash_iter_done(&stream_iter)) {
         struct aws_h2_stream *stream = stream_iter.element.value;
-        aws_hash_iter_next(&stream_iter);
         if (stream->base.id > last_stream) {
             AWS_H2_STREAM_LOG(
                 DEBUG,
                 stream,
                 "stream ID is higher than GOAWAY last stream ID, please retry this stream on a new connection.");
+            /* Delete through the iterator so it accounts for entries the hash table shifts back. */
+            aws_hash_iter_delete(&stream_iter, false);
             s_stream_complete(connection, stream, AWS_ERROR_HTTP_GOAWAY_RECEIVED);
         }
+        aws_hash_iter_next(&stream_iter);
     }
     if (connection->on_goaway_received) {
         /* Inform user about goaway received and the error code. */
