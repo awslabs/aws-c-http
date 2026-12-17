@@ -11,6 +11,10 @@ on:
         description: 'Move every release outside the minor line being released from CHANGELOG.md into .changes/.'
         required: false
         default: 'false'
+      override-abi-check:
+        description: 'Skip the ABI check and decide the bump from PR labels only.'
+        required: false
+        default: 'false'
 
 concurrency:
   group: ${{ github.workflow }}
@@ -47,3 +51,4 @@ jobs:
           lib-name: ${{ env.PACKAGE_NAME }}
           dry-run: ${{ inputs.dry-run }}
           freeze-changelog: ${{ inputs.freeze-changelog }}
+          override-abi-check: ${{ inputs.override-abi-check }}
