@@ -572,6 +572,7 @@ static int s_stream_reset_stream_internal(
         stream_is_init = stream->synced_data.api_state == AWS_H2_STREAM_API_STATE_INIT;
         if (!reset_called && !stream_is_init) {
             cross_thread_work_should_schedule = !stream->synced_data.is_cross_thread_work_task_scheduled;
+            stream->synced_data.is_cross_thread_work_task_scheduled = true;
             stream->synced_data.reset_called = true;
             stream->synced_data.reset_error = stream_error;
         }
