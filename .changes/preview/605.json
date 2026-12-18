@@ -1,0 +1,5 @@
+{
+  "pr": 605,
+  "type": "fix",
+  "summary": "Fixed an HTTP/2 client crash when `aws_http_stream_update_window()` or `aws_http2_stream_write_data()` is called on a stream after `aws_http_stream_cancel()` or `aws_http2_stream_reset()`, before the cancel has been processed. Writes queued before the reset now complete with `AWS_ERROR_HTTP_STREAM_HAS_COMPLETED`."
+}
