@@ -407,20 +407,6 @@ static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void 
         s_unlock_synced_data(stream);
     } /* END CRITICAL SECTION */
 
-    if (window_update_size > 0 && !ignore_window_update) {
-        if (s_stream_send_update_window_if_needed(stream, window_update_size)) {
-            /* Treat this as a connection error */
-            aws_h2_connection_shutdown_due_to_write_err(connection, aws_last_error());
-        }
-    }
-
-    if (reset_called) {
-        struct aws_h2err returned_h2err = s_send_rst_and_close_stream(stream, reset_error);
-        if (aws_h2err_failed(returned_h2err)) {
-            aws_h2_connection_shutdown_due_to_write_err(connection, returned_h2err.aws_code);
-        }
-    }
-
     if (stream->thread_data.waiting_for_writes && !aws_linked_list_empty(&pending_writes)) {
         /* Got more to write, move the stream back to outgoing list */
         aws_linked_list_remove(&stream->node);
@@ -429,6 +415,21 @@ static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void 
     }
     /* move any pending writes to the outgoing write queue */
     aws_linked_list_move_all_back(&stream->thread_data.outgoing_writes, &pending_writes);
+
+    if (window_update_size > 0 && !ignore_window_update) {
+        if (s_stream_send_update_window_if_needed(stream, window_update_size)) {
+            /* Treat this as a connection error */
+            aws_h2_connection_shutdown_due_to_write_err(connection, aws_last_error());
+        }
+    }
+
+    if (reset_called) {
+        /* Reset runs last so stream complete cleans up the writes queued above. */
+        struct aws_h2err returned_h2err = s_send_rst_and_close_stream(stream, reset_error);
+        if (aws_h2err_failed(returned_h2err)) {
+            aws_h2_connection_shutdown_due_to_write_err(connection, returned_h2err.aws_code);
+        }
+    }
 
     /* It's likely that frames were queued while processing cross-thread work.
      * If so, try writing them now */
@@ -572,6 +573,7 @@ static int s_stream_reset_stream_internal(
         stream_is_init = stream->synced_data.api_state == AWS_H2_STREAM_API_STATE_INIT;
         if (!reset_called && !stream_is_init) {
             cross_thread_work_should_schedule = !stream->synced_data.is_cross_thread_work_task_scheduled;
+            stream->synced_data.is_cross_thread_work_task_scheduled = true;
             stream->synced_data.reset_called = true;
             stream->synced_data.reset_error = stream_error;
         }
