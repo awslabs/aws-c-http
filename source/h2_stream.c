@@ -26,7 +26,6 @@ static int s_stream_write_data(
     const struct aws_http_stream_write_data_options *options);
 
 static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void *arg, enum aws_task_status status);
-static void s_h2_stream_destroy_pending_writes(struct aws_h2_stream *stream);
 static struct aws_h2err s_send_rst_and_close_stream(struct aws_h2_stream *stream, struct aws_h2err stream_error);
 static int s_stream_reset_stream_internal(
     struct aws_http_stream *stream_base,
@@ -408,6 +407,15 @@ static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void 
         s_unlock_synced_data(stream);
     } /* END CRITICAL SECTION */
 
+    if (stream->thread_data.waiting_for_writes && !aws_linked_list_empty(&pending_writes)) {
+        /* Got more to write, move the stream back to outgoing list */
+        aws_linked_list_remove(&stream->node);
+        aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+        stream->thread_data.waiting_for_writes = false;
+    }
+    /* move any pending writes to the outgoing write queue */
+    aws_linked_list_move_all_back(&stream->thread_data.outgoing_writes, &pending_writes);
+
     if (window_update_size > 0 && !ignore_window_update) {
         if (s_stream_send_update_window_if_needed(stream, window_update_size)) {
             /* Treat this as a connection error */
@@ -416,25 +424,11 @@ static void s_stream_cross_thread_work_task(struct aws_channel_task *task, void 
     }
 
     if (reset_called) {
+        /* Reset runs last so stream complete cleans up the writes queued above. */
         struct aws_h2err returned_h2err = s_send_rst_and_close_stream(stream, reset_error);
         if (aws_h2err_failed(returned_h2err)) {
             aws_h2_connection_shutdown_due_to_write_err(connection, returned_h2err.aws_code);
         }
-    }
-
-    if (aws_h2_stream_get_state(stream) == AWS_H2_STREAM_STATE_CLOSED) {
-        /* The reset above closed the stream. Writes queued before it was processed can never be sent. */
-        aws_linked_list_move_all_back(&stream->thread_data.outgoing_writes, &pending_writes);
-        s_h2_stream_destroy_pending_writes(stream);
-    } else {
-        if (stream->thread_data.waiting_for_writes && !aws_linked_list_empty(&pending_writes)) {
-            /* Got more to write, move the stream back to outgoing list */
-            aws_linked_list_remove(&stream->node);
-            aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
-            stream->thread_data.waiting_for_writes = false;
-        }
-        /* move any pending writes to the outgoing write queue */
-        aws_linked_list_move_all_back(&stream->thread_data.outgoing_writes, &pending_writes);
     }
 
     /* It's likely that frames were queued while processing cross-thread work.
