@@ -34,6 +34,7 @@ static void s_process_statistics(
     uint64_t bytes_written = 0;
     uint32_t h1_current_outgoing_stream_id = 0;
     uint32_t h1_current_incoming_stream_id = 0;
+    bool h1_was_paused = false;
 
     /*
      * Pull out the data needed to perform the throughput calculation
@@ -41,6 +42,7 @@ static void s_process_statistics(
     size_t stats_count = aws_array_list_length(stats_list);
     bool h2 = false;
     bool h2_was_inactive = false;
+    bool h2_was_paused = false;
 
     for (size_t i = 0; i < stats_count; ++i) {
         struct aws_crt_statistics_base *stats_base = NULL;
@@ -64,6 +66,7 @@ static void s_process_statistics(
                 pending_write_interval_ms = http1_stats->pending_outgoing_stream_ms;
                 h1_current_outgoing_stream_id = http1_stats->current_outgoing_stream_id;
                 h1_current_incoming_stream_id = http1_stats->current_incoming_stream_id;
+                h1_was_paused = http1_stats->was_paused;
 
                 break;
             }
@@ -74,6 +77,7 @@ static void s_process_statistics(
                 pending_read_interval_ms = h2_stats->pending_incoming_stream_ms;
                 pending_write_interval_ms = h2_stats->pending_outgoing_stream_ms;
                 h2_was_inactive |= h2_stats->was_inactive;
+                h2_was_paused |= h2_stats->was_paused;
                 h2 = true;
                 break;
             }
@@ -124,17 +128,23 @@ static void s_process_statistics(
         bytes_per_second);
 
     /*
-     * Check throughput only if the connection has active stream and no gap between.
+     * The pending times are HTTP's view of when IO was expected, while the byte counts come from the socket for the
+     * whole interval. They only describe the same span when there was no gap, so check throughput only if some stream
+     * was expected to move bytes for the whole interval: no moment without an active stream, and no moment when every
+     * stream was paused by the application.
      */
     bool check_throughput = false;
     if (h2) {
-        /* For HTTP/2, check throughput only if there always has any active stream on the connection */
-        check_throughput = !h2_was_inactive;
+        /* For HTTP/2, check throughput only if there always has any active stream on the connection, and the active
+         * streams were never all paused by the application */
+        check_throughput = !h2_was_inactive && !h2_was_paused;
     } else {
-        /* For HTTP/1, check throughput only if at least one stream exists and was observed in that role previously */
+        /* For HTTP/1, check throughput only if at least one stream exists and was observed in that role previously,
+         * and the connection was never paused by the application */
         check_throughput =
-            (h1_current_incoming_stream_id != 0 && h1_current_incoming_stream_id == impl->last_incoming_stream_id) ||
-            (h1_current_outgoing_stream_id != 0 && h1_current_outgoing_stream_id == impl->last_outgoing_stream_id);
+            ((h1_current_incoming_stream_id != 0 && h1_current_incoming_stream_id == impl->last_incoming_stream_id) ||
+             (h1_current_outgoing_stream_id != 0 && h1_current_outgoing_stream_id == impl->last_outgoing_stream_id)) &&
+            !h1_was_paused;
 
         impl->last_outgoing_stream_id = h1_current_outgoing_stream_id;
         impl->last_incoming_stream_id = h1_current_incoming_stream_id;
