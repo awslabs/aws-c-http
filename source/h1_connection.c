@@ -2020,6 +2020,18 @@ static int s_try_process_next_stream_read_message(struct aws_h1_connection *conn
 
     struct aws_h1_stream *incoming_stream = connection->thread_data.incoming_stream;
 
+    /* Client side: this stream already has its full response, but its request is still being sent.
+     * No other request has been sent, so any more data belongs to no response. Close the connection with an error. */
+    if (incoming_stream->base.client_data && incoming_stream->thread_data.is_incoming_message_done) {
+        AWS_LOGF_ERROR(
+            AWS_LS_HTTP_CONNECTION,
+            "id=%p: Received data after a complete response, while the request is still being sent. "
+            "Closing connection.",
+            (void *)&connection->base);
+
+        return aws_raise_error(AWS_ERROR_INVALID_STATE);
+    }
+
     /* Stop processing if stream's window reaches 0. */
     const uint64_t stream_window = incoming_stream->thread_data.stream_window;
     if (stream_window == 0) {
