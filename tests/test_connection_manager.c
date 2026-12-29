@@ -564,6 +564,8 @@ static int s_do_connection_manager_unhealthy_connection_release_test(
 static int s_test_connection_manager_release_connection_unhealthy_via_manager(
     struct aws_allocator *allocator,
     void *ctx) {
+    (void)ctx;
+
     return s_do_connection_manager_unhealthy_connection_release_test(
         allocator, s_mark_connection_address_unhealthy_via_manager);
 }
@@ -575,6 +577,8 @@ AWS_TEST_CASE(
 static int s_test_connection_manager_release_connection_unhealthy_via_resolver(
     struct aws_allocator *allocator,
     void *ctx) {
+    (void)ctx;
+
     return s_do_connection_manager_unhealthy_connection_release_test(
         allocator, s_mark_connection_address_unhealthy_resolver_direct);
 }
