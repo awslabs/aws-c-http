@@ -169,6 +169,20 @@ struct aws_http_connection_manager_options {
      * is supported.  This setting is incompatible with an http proxy.
      */
     struct aws_l4_proxy_config *l4_proxy_config;
+
+    /**
+     * If true, the manager will attempt to avoid using connections to addresses that have exhibited unhealthy behavior
+     * previously.  Within the scope of the manager only, this means addresses that resulted in an ECONNRESET (socket
+     * closed) connection establishment failure.  Within a larger scope (s3 client) this includes addresses that
+     * resulted in a 503 http error or an ECONNRESET (socket closed) on initial read.
+     *
+     * When any of these conditions are true, the following is applied:
+     *   (1) The manager's host resolver is notified of the unhealthy address (which it tracks)
+     *   (2) Any idle connection whose address matches is immediately closed and released
+     *   (3) When a connection is returned to the manager for reuse, we check with the host resolver for the
+     *       health status of the connection's address.  If unhealthy, we release the connection rather than reuse it.
+     */
+    bool drop_unhealthy_addresses;
 };
 
 AWS_EXTERN_C_BEGIN
@@ -235,6 +249,18 @@ AWS_HTTP_API
 void aws_http_connection_manager_fetch_metrics(
     const struct aws_http_connection_manager *manager,
     struct aws_http_manager_metrics *out_metrics);
+
+/**
+ * Notifies the manager to mark an address as unhealthy in its resolver and remove any idle connections
+ * that use the address.  Does nothing if drop_unhealthy_addresses was not enabled for this manager.
+ *
+ * @param manager manager to drop connections from
+ * @param address address considered to be unhealthy for connection purposes
+ */
+AWS_HTTP_API
+void aws_http_connection_manager_penalize_unhealthy_address(
+    struct aws_http_connection_manager *manager,
+    struct aws_byte_cursor address);
 
 AWS_EXTERN_C_END
 AWS_POP_SANE_WARNING_LEVEL

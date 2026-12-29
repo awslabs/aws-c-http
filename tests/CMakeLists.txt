@@ -616,6 +616,9 @@ add_net_test_case(connection_manager_close_and_release)
 add_net_test_case(connection_manager_acquire_release_mix)
 add_net_test_case(connection_manager_max_pending_acquisitions)
 add_net_test_case(connection_manager_max_pending_acquisitions_with_vended_connections)
+add_net_test_case(connection_manager_release_connection_unhealthy_via_manager)
+add_net_test_case(connection_manager_release_connection_unhealthy_via_resolver)
+add_net_test_case(connection_manager_penalize_unhealthy_address)
 
 # Integration test that requires proxy environment in us-east-1 region.
 # TODO: test the server name validation properly

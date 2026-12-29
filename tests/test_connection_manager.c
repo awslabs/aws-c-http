@@ -63,6 +63,7 @@ struct cm_tester_options {
     bool self_lib_init;
     const struct aws_byte_cursor *verify_network_interface_names_array;
     size_t num_network_interface_names;
+    bool drop_unhealthy_connections;
 };
 
 struct cm_tester {
@@ -134,6 +135,8 @@ static void s_cm_tester_on_cm_shutdown_complete(void *user_data) {
     aws_mutex_unlock(&tester->lock);
 }
 
+AWS_STATIC_STRING_FROM_LITERAL(s_cm_testing_host_name, "www.google.com");
+
 static int s_cm_tester_init(struct cm_tester_options *options) {
     struct cm_tester *tester = &s_tester;
 
@@ -195,7 +198,7 @@ static int s_cm_tester_init(struct cm_tester_options *options) {
     tester->tls_ctx = aws_tls_client_ctx_new(options->allocator, &tester->tls_ctx_options);
     ASSERT_NOT_NULL(tester->tls_ctx);
 
-    struct aws_byte_cursor server_name = aws_byte_cursor_from_c_str("www.google.com");
+    struct aws_byte_cursor server_name = aws_byte_cursor_from_string(s_cm_testing_host_name);
 
     aws_tls_connection_options_init_from_ctx(&tester->tls_connection_options, tester->tls_ctx);
 
@@ -230,6 +233,7 @@ static int s_cm_tester_init(struct cm_tester_options *options) {
         .num_initial_settings = options->num_initial_settings,
         .network_interface_names_array = options->verify_network_interface_names_array,
         .num_network_interface_names = options->num_network_interface_names,
+        .drop_unhealthy_addresses = options->drop_unhealthy_connections,
     };
 
     if (options->mock_table) {
@@ -489,6 +493,146 @@ static int s_test_connection_manager_single_connection(struct aws_allocator *all
     return AWS_OP_SUCCESS;
 }
 AWS_TEST_CASE(connection_manager_single_connection, s_test_connection_manager_single_connection);
+
+typedef int(
+    mark_connection_address_unhealthy_function)(struct cm_tester *tester, struct aws_http_connection *connection);
+
+static int s_mark_connection_address_unhealthy_resolver_direct(
+    struct cm_tester *tester,
+    struct aws_http_connection *connection) {
+    const struct aws_socket_endpoint *endpoint = aws_http_connection_get_remote_endpoint(connection);
+
+    struct aws_host_resolver_connection_penalty penalty = {
+        .type = AWS_HRHET_ESTABLISHMENT_FAILURE,
+        .host = aws_byte_cursor_from_string(s_cm_testing_host_name),
+        .address = aws_byte_cursor_from_c_str(endpoint->address),
+    };
+
+    struct aws_host_resolver *resolver = tester->client_bootstrap->host_resolver;
+    return aws_host_resolver_apply_host_resolution_penalty(resolver, &penalty);
+}
+
+static int s_mark_connection_address_unhealthy_via_manager(
+    struct cm_tester *tester,
+    struct aws_http_connection *connection) {
+    const struct aws_socket_endpoint *endpoint = aws_http_connection_get_remote_endpoint(connection);
+
+    aws_http_connection_manager_penalize_unhealthy_address(
+        tester->connection_manager, aws_byte_cursor_from_c_str(endpoint->address));
+
+    return AWS_OP_SUCCESS;
+}
+
+static int s_do_connection_manager_unhealthy_connection_release_test(
+    struct aws_allocator *allocator,
+    mark_connection_address_unhealthy_function *mark_unhealthy) {
+    struct cm_tester_options options = {
+        .allocator = allocator,
+        .max_connections = 1,
+        .drop_unhealthy_connections = true,
+    };
+
+    ASSERT_SUCCESS(s_cm_tester_init(&options));
+
+    s_acquire_connections(1);
+
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(1));
+    struct aws_http_connection *first_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&first_connection, 0);
+
+    // mark the connection's endpoint is unhealthy
+    mark_unhealthy(&s_tester, first_connection);
+
+    ASSERT_SUCCESS(s_release_connections(1, false));
+    ASSERT_UINT_EQUALS(0, s_tester.connection_errors);
+
+    // get a second connection
+    s_acquire_connections(1);
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(2));
+
+    struct aws_http_connection *second_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&second_connection, 1);
+
+    // should not have reused the connection
+    ASSERT_TRUE(first_connection != second_connection);
+
+    ASSERT_SUCCESS(s_cm_tester_clean_up());
+
+    return AWS_OP_SUCCESS;
+}
+
+static int s_test_connection_manager_release_connection_unhealthy_via_manager(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    return s_do_connection_manager_unhealthy_connection_release_test(
+        allocator, s_mark_connection_address_unhealthy_via_manager);
+}
+
+AWS_TEST_CASE(
+    connection_manager_release_connection_unhealthy_via_manager,
+    s_test_connection_manager_release_connection_unhealthy_via_manager);
+
+static int s_test_connection_manager_release_connection_unhealthy_via_resolver(
+    struct aws_allocator *allocator,
+    void *ctx) {
+    (void)ctx;
+
+    return s_do_connection_manager_unhealthy_connection_release_test(
+        allocator, s_mark_connection_address_unhealthy_resolver_direct);
+}
+
+AWS_TEST_CASE(
+    connection_manager_release_connection_unhealthy_via_resolver,
+    s_test_connection_manager_release_connection_unhealthy_via_resolver);
+
+static int s_test_connection_manager_penalize_unhealthy_address(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct cm_tester_options options = {
+        .allocator = allocator,
+        .max_connections = 1,
+        .drop_unhealthy_connections = true,
+    };
+
+    ASSERT_SUCCESS(s_cm_tester_init(&options));
+
+    s_acquire_connections(1);
+
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(1));
+    struct aws_http_connection *first_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&first_connection, 0);
+
+    const struct aws_socket_endpoint *endpoint = aws_http_connection_get_remote_endpoint(first_connection);
+    struct aws_byte_buf endpoint_name;
+    aws_byte_buf_init_copy_from_cursor(&endpoint_name, allocator, aws_byte_cursor_from_c_str(endpoint->address));
+
+    ASSERT_SUCCESS(s_release_connections(1, false));
+    ASSERT_UINT_EQUALS(0, s_tester.connection_errors);
+
+    // invoke the public penalize address API (pretend we're the s3 client and got a 503)
+    aws_http_connection_manager_penalize_unhealthy_address(
+        s_tester.connection_manager, aws_byte_cursor_from_buf(&endpoint_name));
+
+    aws_byte_buf_clean_up(&endpoint_name);
+
+    // get a second connection
+    s_acquire_connections(1);
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(2));
+
+    struct aws_http_connection *second_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&second_connection, 1);
+
+    // should not have reused the connection
+    ASSERT_TRUE(first_connection != second_connection);
+
+    ASSERT_SUCCESS(s_cm_tester_clean_up());
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(connection_manager_penalize_unhealthy_address, s_test_connection_manager_penalize_unhealthy_address);
 
 static int s_test_connection_manager_proxy_envrionment_empty_string(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;

@@ -13,11 +13,11 @@
 
 #include <aws/io/channel_bootstrap.h>
 #include <aws/io/event_loop.h>
+#include <aws/io/host_resolver.h>
 #include <aws/io/l4_proxy.h>
 #include <aws/io/logging.h>
 #include <aws/io/socket.h>
 #include <aws/io/tls_channel_handler.h>
-#include <aws/io/uri.h>
 
 #include <aws/common/clock.h>
 #include <aws/common/hash_table.h>
@@ -25,8 +25,6 @@
 #include <aws/common/mutex.h>
 #include <aws/common/ref_count.h>
 #include <aws/common/string.h>
-
-#include "aws/io/l4_proxy.h"
 
 #ifdef _MSC_VER
 #    pragma warning(disable : 4232) /* function pointer to dll symbol */
@@ -316,6 +314,8 @@ struct aws_http_connection_manager {
      * Current index in the network_interface_names array_list.
      */
     size_t network_interface_names_index;
+
+    bool drop_unhealthy_addresses;
 };
 
 struct aws_http_connection_manager_snapshot {
@@ -1019,6 +1019,8 @@ struct aws_http_connection_manager *aws_http_connection_manager_new(
         }
     }
 
+    manager->drop_unhealthy_addresses = options->drop_unhealthy_addresses;
+
     /* NOTHING can fail after here */
     s_schedule_culling(manager);
 
@@ -1392,6 +1394,22 @@ int aws_http_connection_manager_release_connection(
     int result = AWS_OP_ERR;
     bool should_release_connection = !manager->system_vtable->aws_http_connection_new_requests_allowed(connection);
 
+    // check the health status of the address the connection is bound to, and if appropriate, drop the connection
+    if (manager->drop_unhealthy_addresses) {
+        const struct aws_socket_endpoint *endpoint = aws_http_connection_get_remote_endpoint(connection);
+        if (endpoint != NULL) {
+            struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(manager->host);
+            struct aws_byte_cursor address_cursor = aws_byte_cursor_from_c_str(endpoint->address);
+            enum aws_host_address_health_category_type health_status = AWS_HAHCT_UNKNOWN;
+            if (!aws_host_resolver_check_address_health(
+                    manager->bootstrap->host_resolver, host_cursor, address_cursor, &health_status)) {
+                if (health_status == AWS_HAHCT_UNHEALTHY) {
+                    should_release_connection = true;
+                }
+            }
+        }
+    }
+
     AWS_LOGF_DEBUG(
         AWS_LS_HTTP_CONNECTION_MANAGER,
         "id=%p: User releasing connection (id=%p)",
@@ -1546,6 +1564,8 @@ static void s_aws_http_connection_manager_h2_on_initial_settings_completed(
     s_aws_http_connection_manager_execute_transaction(&work);
 }
 
+static void s_aws_http_connection_manager_drop_unhealthy_idle_connections(struct aws_http_connection_manager *manager);
+
 static void s_aws_http_connection_manager_on_connection_setup(
     struct aws_http_connection *connection,
     int error_code,
@@ -1562,6 +1582,10 @@ static void s_aws_http_connection_manager_on_connection_setup(
             (void *)manager,
             (void *)connection);
     } else {
+        if (error_code == AWS_IO_SOCKET_CLOSED) {
+            s_aws_http_connection_manager_drop_unhealthy_idle_connections(manager);
+        }
+
         AWS_LOGF_WARN(
             AWS_LS_HTTP_CONNECTION_MANAGER,
             "id=%p: Failed to obtain new connection from http layer, error %d(%s)",
@@ -1751,4 +1775,79 @@ void aws_http_connection_manager_fetch_metrics(
     out_metrics->pending_concurrency_acquires = manager->pending_acquisition_count;
     out_metrics->leased_concurrency = manager->internal_ref[AWS_HCMCT_VENDED_CONNECTION];
     AWS_FATAL_ASSERT(aws_mutex_unlock((struct aws_mutex *)(void *)&manager->lock) == AWS_OP_SUCCESS);
+}
+
+static void s_aws_http_connection_manager_drop_unhealthy_idle_connections(struct aws_http_connection_manager *manager) {
+
+    if (!manager->drop_unhealthy_addresses) {
+        return;
+    }
+
+    struct aws_byte_cursor host_cursor = aws_byte_cursor_from_string(manager->host);
+
+    struct aws_connection_management_transaction work;
+    s_aws_connection_management_transaction_init(&work, manager);
+
+    // release any idle connections using this address
+    aws_mutex_lock(&manager->lock);
+    if (manager->state == AWS_HCMST_READY) {
+        const struct aws_linked_list_node *idle_connections_end = aws_linked_list_end(&manager->idle_connections);
+        struct aws_linked_list_node *idle_connections_current = aws_linked_list_begin(&manager->idle_connections);
+        while (idle_connections_current != idle_connections_end) {
+            struct aws_linked_list_node *node = idle_connections_current;
+            struct aws_idle_connection *current_idle_connection =
+                AWS_CONTAINER_OF(node, struct aws_idle_connection, node);
+            idle_connections_current = aws_linked_list_next(idle_connections_current);
+
+            const struct aws_socket_endpoint *idle_endpoint =
+                aws_http_connection_get_remote_endpoint(current_idle_connection->connection);
+            struct aws_byte_cursor idle_endpoint_address = aws_byte_cursor_from_c_str(idle_endpoint->address);
+
+            enum aws_host_address_health_category_type address_status = AWS_HAHCT_UNKNOWN;
+            if (aws_host_resolver_check_address_health(
+                    manager->bootstrap->host_resolver, host_cursor, idle_endpoint_address, &address_status)) {
+                continue;
+            }
+
+            if (address_status != AWS_HAHCT_UNHEALTHY) {
+                continue;
+            }
+
+            aws_linked_list_remove(node);
+            aws_linked_list_push_back(&work.connections_to_release, node);
+            --manager->idle_connection_count;
+
+            AWS_LOGF_DEBUG(
+                AWS_LS_HTTP_CONNECTION_MANAGER,
+                "id=%p: culling unhealthy idle connection (%p)",
+                (void *)manager,
+                (void *)current_idle_connection->connection);
+        }
+    }
+
+    s_aws_http_connection_manager_get_snapshot(manager, &work.snapshot);
+
+    aws_mutex_unlock(&manager->lock);
+
+    s_aws_http_connection_manager_execute_transaction(&work);
+}
+
+void aws_http_connection_manager_penalize_unhealthy_address(
+    struct aws_http_connection_manager *manager,
+    struct aws_byte_cursor address) {
+
+    if (!manager->drop_unhealthy_addresses) {
+        return;
+    }
+
+    // let the host resolver know this address is unhealthy
+    struct aws_host_resolver_connection_penalty penalty;
+    AWS_ZERO_STRUCT(penalty);
+    penalty.type = AWS_HRHET_MAJOR;
+    penalty.host = aws_byte_cursor_from_string(manager->host);
+    penalty.address = address;
+
+    aws_host_resolver_apply_host_resolution_penalty(manager->bootstrap->host_resolver, &penalty);
+
+    s_aws_http_connection_manager_drop_unhealthy_idle_connections(manager);
 }
