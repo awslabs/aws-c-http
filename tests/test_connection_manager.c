@@ -587,6 +587,53 @@ AWS_TEST_CASE(
     connection_manager_release_connection_unhealthy_via_resolver,
     s_test_connection_manager_release_connection_unhealthy_via_resolver);
 
+static int s_test_connection_manager_penalize_unhealthy_address(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    struct cm_tester_options options = {
+        .allocator = allocator,
+        .max_connections = 1,
+        .drop_unhealthy_connections = true,
+    };
+
+    ASSERT_SUCCESS(s_cm_tester_init(&options));
+
+    s_acquire_connections(1);
+
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(1));
+    struct aws_http_connection *first_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&first_connection, 0);
+
+    const struct aws_socket_endpoint *endpoint = aws_http_connection_get_remote_endpoint(first_connection);
+    struct aws_byte_buf endpoint_name;
+    aws_byte_buf_init_copy_from_cursor(&endpoint_name, allocator, aws_byte_cursor_from_c_str(endpoint->address));
+
+    ASSERT_SUCCESS(s_release_connections(1, false));
+    ASSERT_UINT_EQUALS(0, s_tester.connection_errors);
+
+    // invoke the public penalize address API (pretend we're the s3 client and got a 503)
+    aws_http_connection_manager_penalize_unhealthy_address(
+        s_tester.connection_manager, aws_byte_cursor_from_buf(&endpoint_name));
+
+    aws_byte_buf_clean_up(&endpoint_name);
+
+    // get a second connection
+    s_acquire_connections(1);
+    ASSERT_SUCCESS(s_wait_on_connection_reply_count(2));
+
+    struct aws_http_connection *second_connection = NULL;
+    aws_array_list_get_at(&s_tester.connections, (void *)&second_connection, 1);
+
+    // should not have reused the connection
+    ASSERT_TRUE(first_connection != second_connection);
+
+    ASSERT_SUCCESS(s_cm_tester_clean_up());
+
+    return AWS_OP_SUCCESS;
+}
+
+AWS_TEST_CASE(connection_manager_penalize_unhealthy_address, s_test_connection_manager_penalize_unhealthy_address);
+
 static int s_test_connection_manager_proxy_envrionment_empty_string(struct aws_allocator *allocator, void *ctx) {
     (void)ctx;
     /* Set proxy related environment variables to empty string and make sure we just skip proxy */
