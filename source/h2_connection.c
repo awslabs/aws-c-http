@@ -1531,6 +1531,18 @@ static struct aws_h2err s_decoder_on_settings(
                             "window to exceed the maximum size");
                         goto error;
                     }
+                    if (stream->thread_data.peer_window_stalled &&
+                        stream->thread_data.window_size_peer > AWS_H2_MIN_WINDOW_SIZE) {
+                        stream->thread_data.peer_window_stalled = false;
+                        AWS_H2_STREAM_LOGF(
+                            DEBUG,
+                            stream,
+                            "Peer stream's flow-control window is resumed by SETTINGS to %" PRId32
+                            ". Stream will resume sending data.",
+                            stream->thread_data.window_size_peer);
+                        aws_linked_list_remove(&stream->node);
+                        aws_linked_list_push_back(&connection->thread_data.outgoing_streams_list, &stream->node);
+                    }
                 }
             } break;
             case AWS_HTTP2_SETTINGS_MAX_FRAME_SIZE: {
@@ -1748,14 +1760,16 @@ struct aws_h2err s_decoder_on_goaway(
     struct aws_hash_iter stream_iter = aws_hash_iter_begin(&connection->thread_data.active_streams_map);
     while (!aws_hash_iter_done(&stream_iter)) {
         struct aws_h2_stream *stream = stream_iter.element.value;
-        aws_hash_iter_next(&stream_iter);
         if (stream->base.id > last_stream) {
             AWS_H2_STREAM_LOG(
                 DEBUG,
                 stream,
                 "stream ID is higher than GOAWAY last stream ID, please retry this stream on a new connection.");
+            /* Delete through the iterator so it accounts for entries the hash table shifts back. */
+            aws_hash_iter_delete(&stream_iter, false);
             s_stream_complete(connection, stream, AWS_ERROR_HTTP_GOAWAY_RECEIVED);
         }
+        aws_hash_iter_next(&stream_iter);
     }
     if (connection->on_goaway_received) {
         /* Inform user about goaway received and the error code. */
