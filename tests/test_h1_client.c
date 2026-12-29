@@ -5801,6 +5801,63 @@ H1_CLIENT_TEST_CASE(h1_client_response_indeterminate_length_empty_body) {
     return AWS_OP_SUCCESS;
 }
 
+/* Test: A response arrives before the request is fully sent, and bytes behind it start another message with no
+ * Content-Length or Transfer-Encoding. No other request has been sent, so the extra bytes belong to no response.
+ * They must not be decoded into the stream as another message. The connection closes with an error, and the
+ * stream still completes successfully with the first response. */
+H1_CLIENT_TEST_CASE(h1_client_response_indeterminate_length_after_stream_complete) {
+    (void)ctx;
+    struct tester tester;
+    ASSERT_SUCCESS(s_tester_init(&tester, allocator));
+
+    struct slow_body_sender body_sender;
+    AWS_ZERO_STRUCT(body_sender);
+    s_slow_body_sender_init(&body_sender);
+    struct aws_input_stream *body_stream = &body_sender.base;
+
+    struct aws_http_header headers[] = {
+        {
+            .name = aws_byte_cursor_from_c_str("Content-Length"),
+            .value = aws_byte_cursor_from_c_str("16"),
+        },
+    };
+
+    struct aws_http_message *request = aws_http_message_new_request(allocator);
+    ASSERT_NOT_NULL(request);
+    ASSERT_SUCCESS(aws_http_message_set_request_method(request, aws_byte_cursor_from_c_str("PUT")));
+    ASSERT_SUCCESS(aws_http_message_set_request_path(request, aws_byte_cursor_from_c_str("/plan.txt")));
+    ASSERT_SUCCESS(aws_http_message_add_header_array(request, headers, AWS_ARRAY_SIZE(headers)));
+    aws_http_message_set_body_stream(request, body_stream);
+
+    struct client_stream_tester stream_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&stream_tester, &tester, request));
+
+    testing_channel_run_currently_queued_tasks(&tester.testing_channel);
+
+    aws_http_message_destroy(request);
+    aws_input_stream_release(body_stream);
+
+    /* A complete response, followed by the start of another message with an indeterminate-length body */
+    ASSERT_SUCCESS(testing_channel_push_read_str_ignore_errors(
+        &tester.testing_channel,
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 404 Not Found\r\n\r\n"));
+    testing_channel_drain_queued_tasks(&tester.testing_channel);
+
+    /* The extra data closes the connection with an error */
+    ASSERT_TRUE(testing_channel_is_shutdown_completed(&tester.testing_channel));
+    ASSERT_INT_EQUALS(AWS_ERROR_INVALID_STATE, testing_channel_get_shutdown_error_code(&tester.testing_channel));
+
+    /* The stream completes with the first response. The extra data is not decoded into it. */
+    ASSERT_TRUE(stream_tester.complete);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, stream_tester.on_complete_error_code);
+    ASSERT_INT_EQUALS(200, stream_tester.response_status);
+
+    client_stream_tester_clean_up(&stream_tester);
+    ASSERT_SUCCESS(s_tester_clean_up(&tester));
+    return AWS_OP_SUCCESS;
+}
+
 /* Test: 1xx and 204 responses must NOT enter indeterminate-length mode (body_headers_forbidden) */
 H1_CLIENT_TEST_CASE(h1_client_response_204_no_indeterminate_length) {
     (void)ctx;
