@@ -2020,6 +2020,91 @@ TEST_CASE(h2_client_stream_send_data_controlled_by_stream_window_size) {
     return s_tester_clean_up();
 }
 
+/* Test a stream stalled on the peer's stream window resumes when SETTINGS_INITIAL_WINDOW_SIZE raises that window */
+TEST_CASE(h2_client_stream_resume_data_on_initial_window_size_increase) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+
+    /* fake peer sends setting with 5 initial window size */
+    struct aws_http2_setting small_settings[] = {
+        {.id = AWS_HTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = 5},
+    };
+    struct aws_h2_frame *settings =
+        aws_h2_frame_new_settings(allocator, small_settings, AWS_ARRAY_SIZE(small_settings), false /*ack*/);
+    ASSERT_NOT_NULL(settings);
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface(&s_tester.peer, settings));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *request = aws_http2_message_new_request(allocator);
+    ASSERT_NOT_NULL(request);
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "POST"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/"),
+    };
+    aws_http_message_add_header_array(request, request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+    struct aws_byte_cursor body_cursor = aws_byte_cursor_from_c_str("hello CRT!");
+    struct aws_input_stream *request_body = aws_input_stream_new_from_cursor(allocator, &body_cursor);
+    aws_http_message_set_body_stream(request, request_body);
+
+    struct client_stream_tester stream_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&stream_tester, request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    uint32_t stream_id = aws_http_stream_get_id(stream_tester.stream);
+
+    /* stream is stalled on the 5-byte window, so only HEADERS went out */
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    ASSERT_NULL(h2_decode_tester_find_stream_frame(&s_tester.peer.decode, AWS_H2_FRAME_T_DATA, stream_id, 0, NULL));
+
+    /* fake peer raises INITIAL_WINDOW_SIZE, so the stream window becomes 65535 */
+    struct aws_http2_setting large_settings[] = {
+        {.id = AWS_HTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = AWS_H2_INIT_WINDOW_SIZE},
+    };
+    settings = aws_h2_frame_new_settings(allocator, large_settings, AWS_ARRAY_SIZE(large_settings), false /*ack*/);
+    ASSERT_NOT_NULL(settings);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, settings));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    bool data_after_settings =
+        h2_decode_tester_find_stream_frame(&s_tester.peer.decode, AWS_H2_FRAME_T_DATA, stream_id, 0, NULL) != NULL;
+
+    /* a later WINDOW_UPDATE on the stream must not be needed, but must not leave it stalled either */
+    struct aws_h2_frame *window_update = aws_h2_frame_new_window_update(allocator, stream_id, 1000);
+    ASSERT_NOT_NULL(window_update);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, window_update));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    bool data_after_window_update =
+        h2_decode_tester_find_stream_frame(&s_tester.peer.decode, AWS_H2_FRAME_T_DATA, stream_id, 0, NULL) != NULL;
+
+    ASSERT_TRUE(
+        data_after_settings,
+        "No DATA after SETTINGS_INITIAL_WINDOW_SIZE raised the stalled stream's peer window from 5 to 65535 "
+        "(DATA after a further stream WINDOW_UPDATE of 1000: %s)",
+        data_after_window_update ? "yes" : "no");
+    ASSERT_SUCCESS(h2_decode_tester_check_data_str_across_frames(
+        &s_tester.peer.decode, stream_id, "hello CRT!", true /*expect_end_stream*/));
+
+    struct aws_http_header response_headers_src[] = {
+        DEFINE_HEADER(":status", "200"),
+    };
+    struct aws_http_headers *response_headers = aws_http_headers_new(allocator);
+    aws_http_headers_add_array(response_headers, response_headers_src, AWS_ARRAY_SIZE(response_headers_src));
+    struct aws_h2_frame *response_frame =
+        aws_h2_frame_new_headers(allocator, stream_id, response_headers, true /*end_stream*/, 0, NULL);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, response_frame));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(stream_tester.complete);
+    ASSERT_INT_EQUALS(AWS_ERROR_SUCCESS, stream_tester.on_complete_error_code);
+    ASSERT_INT_EQUALS(200, stream_tester.response_status);
+
+    aws_http_headers_release(response_headers);
+    aws_http_message_release(request);
+    client_stream_tester_clean_up(&stream_tester);
+    aws_input_stream_release(request_body);
+    return s_tester_clean_up();
+}
+
 /* Test stream window size becomes negative, and will resume only when it back to positive again. */
 TEST_CASE(h2_client_stream_send_data_controlled_by_negative_stream_window_size) {
     ASSERT_SUCCESS(s_tester_init(allocator, ctx));
@@ -3347,6 +3432,61 @@ TEST_CASE(h2_client_conn_receive_goaway) {
 
     /* clean up */
     aws_http_headers_release(response_headers);
+    for (size_t i = 0; i < NUM_STREAMS; ++i) {
+        client_stream_tester_clean_up(&stream_testers[i]);
+        aws_http_message_release(requests[i]);
+    }
+    return s_tester_clean_up();
+}
+
+/* Test client completes every stream above GOAWAY last-stream-id when many streams are active */
+TEST_CASE(h2_client_conn_receive_goaway_many_streams) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+
+    /* get connection preface and acks out of the way */
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    /* enough streams for the active streams map to grow and have colliding entries */
+    enum { NUM_STREAMS = 100 };
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "GET"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/a.txt"),
+    };
+    struct aws_http_message *requests[NUM_STREAMS];
+    struct client_stream_tester stream_testers[NUM_STREAMS];
+    for (size_t i = 0; i < NUM_STREAMS; ++i) {
+        requests[i] = aws_http2_message_new_request(allocator);
+        aws_http_message_add_header_array(requests[i], request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+        ASSERT_SUCCESS(s_stream_tester_init(&stream_testers[i], requests[i]));
+    }
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* fake peer send a GOAWAY frame indicating only the first request will be processed */
+    uint32_t last_stream_id = aws_http_stream_get_id(stream_testers[0].stream);
+    struct aws_byte_cursor debug_info;
+    AWS_ZERO_STRUCT(debug_info);
+    struct aws_h2_frame *peer_frame =
+        aws_h2_frame_new_goaway(allocator, last_stream_id, AWS_HTTP2_ERR_NO_ERROR, debug_info);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, peer_frame));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+
+    /* validate the first request is still open and every other request finished with GOAWAY_RECEIVED */
+    ASSERT_TRUE(aws_http_connection_is_open(s_tester.connection));
+    ASSERT_FALSE(stream_testers[0].complete);
+    for (size_t i = 1; i < NUM_STREAMS; ++i) {
+        ASSERT_TRUE(stream_testers[i].complete);
+        ASSERT_INT_EQUALS(AWS_ERROR_HTTP_GOAWAY_RECEIVED, stream_testers[i].on_complete_error_code);
+    }
+
+    /* shutdown channel */
+    aws_channel_shutdown(s_tester.testing_channel.channel, AWS_ERROR_SUCCESS);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(testing_channel_is_shutdown_completed(&s_tester.testing_channel));
+
+    /* clean up */
     for (size_t i = 0; i < NUM_STREAMS; ++i) {
         client_stream_tester_clean_up(&stream_testers[i]);
         aws_http_message_release(requests[i]);
@@ -5024,6 +5164,109 @@ TEST_CASE(h2_client_stream_cancel_stream) {
     return s_tester_clean_up();
 }
 
+/* Cancel or reset a stream, then update its window before the connection's thread has processed the cancel.
+ * The stream must be reset exactly once and the channel must shut down cleanly afterwards. */
+static int s_stream_reset_then_update_window(
+    struct aws_allocator *allocator,
+    void *ctx,
+    bool use_reset_api,
+    bool reset_on_channel_thread,
+    bool update_on_channel_thread) {
+
+    ASSERT_SUCCESS(s_manual_window_management_tester_init(
+        allocator, false /*conn*/, true /*stream*/, AWS_H2_INIT_WINDOW_SIZE, ctx));
+    /* get connection preface and acks out of the way */
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    /* send request */
+    struct aws_http_message *request = aws_http2_message_new_request(allocator);
+    ASSERT_NOT_NULL(request);
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "GET"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/"),
+    };
+    aws_http_message_add_header_array(request, request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+    struct client_stream_tester stream_tester;
+    ASSERT_SUCCESS(s_stream_tester_init(&stream_tester, request));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    uint32_t stream_id = aws_http_stream_get_id(stream_tester.stream);
+
+    /* fake peer sends response headers */
+    struct aws_http_header response_headers_src[] = {
+        DEFINE_HEADER(":status", "200"),
+    };
+    struct aws_http_headers *response_headers = aws_http_headers_new(allocator);
+    aws_http_headers_add_array(response_headers, response_headers_src, AWS_ARRAY_SIZE(response_headers_src));
+    struct aws_h2_frame *response_frame =
+        aws_h2_frame_new_headers(allocator, stream_id, response_headers, false /*end_stream*/, 0, NULL);
+    ASSERT_SUCCESS(h2_fake_peer_send_frame(&s_tester.peer, response_frame));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    size_t frames_count = h2_decode_tester_frame_count(&s_tester.peer.decode);
+
+    /* reset the stream, then update its window before the cross-thread work runs */
+    testing_channel_set_is_on_users_thread(&s_tester.testing_channel, reset_on_channel_thread);
+    if (use_reset_api) {
+        ASSERT_SUCCESS(aws_http2_stream_reset(stream_tester.stream, AWS_HTTP2_ERR_CANCEL));
+    } else {
+        aws_http_stream_cancel_default_error(stream_tester.stream);
+    }
+    testing_channel_set_is_on_users_thread(&s_tester.testing_channel, update_on_channel_thread);
+    aws_http_stream_update_window(stream_tester.stream, 100);
+    testing_channel_set_is_on_users_thread(&s_tester.testing_channel, true);
+
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(stream_tester.complete);
+    ASSERT_INT_EQUALS(
+        use_reset_api ? AWS_ERROR_HTTP_RST_STREAM_SENT : AWS_ERROR_HTTP_STREAM_CANCELLED,
+        stream_tester.on_complete_error_code);
+    ASSERT_TRUE(aws_http_connection_is_open(s_tester.connection));
+
+    /* validate that exactly one RST_STREAM was sent */
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    size_t rst_stream_idx = 0;
+    struct h2_decoded_frame *rst_stream_frame = h2_decode_tester_find_frame(
+        &s_tester.peer.decode, AWS_H2_FRAME_T_RST_STREAM, frames_count /*search_start_idx*/, &rst_stream_idx);
+    ASSERT_NOT_NULL(rst_stream_frame);
+    ASSERT_UINT_EQUALS(AWS_HTTP2_ERR_CANCEL, rst_stream_frame->error_code);
+    ASSERT_NULL(h2_decode_tester_find_frame(
+        &s_tester.peer.decode, AWS_H2_FRAME_T_RST_STREAM, rst_stream_idx + 1 /*search_start_idx*/, NULL));
+
+    /* the channel must still shut down cleanly */
+    aws_channel_shutdown(s_tester.testing_channel.channel, AWS_ERROR_SUCCESS);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(testing_channel_is_shutdown_completed(&s_tester.testing_channel));
+
+    /* clean up */
+    aws_http_headers_release(response_headers);
+    aws_http_message_release(request);
+    client_stream_tester_clean_up(&stream_tester);
+    return s_tester_clean_up();
+}
+
+TEST_CASE(h2_client_stream_cancel_then_update_window) {
+    return s_stream_reset_then_update_window(
+        allocator, ctx, false /*use_reset_api*/, true /*reset_on_channel_thread*/, true /*update_on_channel_thread*/);
+}
+
+TEST_CASE(h2_client_stream_cancel_then_update_window_from_other_thread) {
+    return s_stream_reset_then_update_window(
+        allocator, ctx, false /*use_reset_api*/, true /*reset_on_channel_thread*/, false /*update_on_channel_thread*/);
+}
+
+TEST_CASE(h2_client_stream_cancel_from_other_thread_then_update_window) {
+    return s_stream_reset_then_update_window(
+        allocator, ctx, false /*use_reset_api*/, false /*reset_on_channel_thread*/, true /*update_on_channel_thread*/);
+}
+
+TEST_CASE(h2_client_stream_reset_then_update_window) {
+    return s_stream_reset_then_update_window(
+        allocator, ctx, true /*use_reset_api*/, false /*reset_on_channel_thread*/, false /*update_on_channel_thread*/);
+}
+
 TEST_CASE(h2_client_stream_keeps_alive_for_cross_thread_task) {
 
     ASSERT_SUCCESS(s_tester_init(allocator, ctx));
@@ -6364,6 +6607,76 @@ TEST_CASE(h2_client_manual_data_write_read_broken) {
     client_stream_tester_clean_up(&stream_tester);
 
     /* clean up */
+    return s_tester_clean_up();
+}
+
+/* Cancel a stream that is waiting for manual writes, then write data before the connection's thread has processed
+ * the cancel. The write must fail, the stream must be reset once, and the channel must shut down cleanly. */
+TEST_CASE(h2_client_stream_cancel_then_write_data) {
+    ASSERT_SUCCESS(s_tester_init(allocator, ctx));
+    /* get connection preface and acks out of the way */
+    ASSERT_SUCCESS(h2_fake_peer_send_connection_preface_default_settings(&s_tester.peer));
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+
+    struct aws_http_message *request = aws_http2_message_new_request(allocator);
+    ASSERT_NOT_NULL(request);
+    struct aws_http_header request_headers_src[] = {
+        DEFINE_HEADER(":method", "PUT"),
+        DEFINE_HEADER(":scheme", "https"),
+        DEFINE_HEADER(":path", "/"),
+    };
+    aws_http_message_add_header_array(request, request_headers_src, AWS_ARRAY_SIZE(request_headers_src));
+    struct client_stream_tester stream_tester;
+    struct client_stream_tester_options options = {
+        .request = request,
+        .connection = s_tester.connection,
+        .http2_manual_write = true,
+    };
+    ASSERT_SUCCESS(client_stream_tester_init(&stream_tester, s_tester.alloc, &options));
+    /* HEADERS are sent and the stream now waits for writes */
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    size_t frames_count = h2_decode_tester_frame_count(&s_tester.peer.decode);
+
+    /* cancel, then write before the cross-thread work runs */
+    aws_http_stream_cancel_default_error(stream_tester.stream);
+    struct aws_input_stream *data_stream = aws_input_stream_new_tester(allocator, aws_byte_cursor_from_c_str("abcd"));
+    int write_error_code = 0;
+    struct aws_http2_stream_write_data_options write = {
+        .data = data_stream,
+        .end_stream = true,
+        .on_complete = s_http_stream_write_complete_fn,
+        .user_data = &write_error_code,
+    };
+    ASSERT_SUCCESS(aws_http2_stream_write_data(stream_tester.stream, &write));
+    aws_input_stream_release(data_stream);
+
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(stream_tester.complete);
+    ASSERT_INT_EQUALS(AWS_ERROR_HTTP_STREAM_CANCELLED, stream_tester.on_complete_error_code);
+    ASSERT_INT_EQUALS(AWS_ERROR_HTTP_STREAM_HAS_COMPLETED, write_error_code);
+    ASSERT_TRUE(aws_http_connection_is_open(s_tester.connection));
+
+    /* validate that one RST_STREAM and no DATA was sent */
+    ASSERT_SUCCESS(h2_fake_peer_decode_messages_from_testing_channel(&s_tester.peer));
+    size_t rst_stream_idx = 0;
+    struct h2_decoded_frame *rst_stream_frame = h2_decode_tester_find_frame(
+        &s_tester.peer.decode, AWS_H2_FRAME_T_RST_STREAM, frames_count /*search_start_idx*/, &rst_stream_idx);
+    ASSERT_NOT_NULL(rst_stream_frame);
+    ASSERT_UINT_EQUALS(AWS_HTTP2_ERR_CANCEL, rst_stream_frame->error_code);
+    ASSERT_NULL(h2_decode_tester_find_frame(
+        &s_tester.peer.decode, AWS_H2_FRAME_T_RST_STREAM, rst_stream_idx + 1 /*search_start_idx*/, NULL));
+    ASSERT_NULL(h2_decode_tester_find_frame(&s_tester.peer.decode, AWS_H2_FRAME_T_DATA, frames_count, NULL));
+
+    /* the channel must still shut down cleanly */
+    aws_channel_shutdown(s_tester.testing_channel.channel, AWS_ERROR_SUCCESS);
+    testing_channel_drain_queued_tasks(&s_tester.testing_channel);
+    ASSERT_TRUE(testing_channel_is_shutdown_completed(&s_tester.testing_channel));
+
+    /* clean up */
+    aws_http_message_release(request);
+    client_stream_tester_clean_up(&stream_tester);
     return s_tester_clean_up();
 }
 

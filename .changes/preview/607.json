@@ -1,0 +1,5 @@
+{
+  "pr": 607,
+  "type": "fix",
+  "summary": "close HTTP/1.1 connection on incoming data after a complete responds"
+}
