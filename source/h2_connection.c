@@ -256,9 +256,10 @@ static bool s_stream_is_paused(const struct aws_h2_connection *connection, const
 
 /* Set stats.was_paused if there are active streams and all of them are paused. */
 static void s_update_stats_was_paused(struct aws_h2_connection *connection) {
-    if (connection->thread_data.stats.was_paused ||
+    if (connection->thread_data.stats.was_paused || connection->thread_data.stats_data_received ||
         aws_hash_table_get_entry_count(&connection->thread_data.active_streams_map) == 0) {
-        /* Already set for this report, or no active streams, which is was_inactive's case */
+        /* Already set for this report, a sending stream received DATA in this report, or no active streams, which is
+         * was_inactive's case */
         return;
     }
     for (struct aws_hash_iter iter = aws_hash_iter_begin(&connection->thread_data.active_streams_map);
@@ -1366,9 +1367,17 @@ struct aws_h2err s_decoder_on_data_begin(
     }
 
     if (stream) {
-        err = aws_h2_stream_on_decoder_data_begin(stream, payload_len, total_padding_bytes, end_stream);
+        bool stream_closed = false;
+        err = aws_h2_stream_on_decoder_data_begin(stream, payload_len, total_padding_bytes, end_stream, &stream_closed);
         if (aws_h2err_failed(err)) {
             return err;
+        }
+        if (stream_closed) {
+            stream = NULL; /* The stream may be destroyed, do not touch again */
+        } else if (payload_len != 0 && stream->thread_data.state == AWS_H2_STREAM_STATE_OPEN) {
+            /* A sending stream received DATA, so this report is not paused, even if it was flagged earlier */
+            connection->thread_data.stats_data_received = true;
+            connection->thread_data.stats.was_paused = false;
         }
     }
     /* Handle automatic updates of the connection flow window */
@@ -1387,8 +1396,10 @@ struct aws_h2err s_decoder_on_data_begin(
         return aws_h2err_from_last_error();
     }
 
-    /* Only scan when the data closed one of our flow-control windows */
-    if (connection->thread_data.window_size_self == 0 || (stream && stream->thread_data.window_size_self <= 0)) {
+    /* Only scan when the data closed one of our flow-control windows. Skip it for END_STREAM: the stream reads no more
+     * data, so its closed window is not a pause. Stream completion scans again. */
+    if (!end_stream &&
+        (connection->thread_data.window_size_self == 0 || (stream && stream->thread_data.window_size_self <= 0))) {
         s_update_stats_was_paused(connection);
     }
 
@@ -1664,6 +1675,8 @@ static struct aws_h2err s_decoder_on_settings_ack(void *userdata) {
                         goto error;
                     }
                 }
+                /* A smaller initial window can close our stream windows without any DATA */
+                s_update_stats_was_paused(connection);
             } break;
             case AWS_HTTP2_SETTINGS_MAX_FRAME_SIZE: {
                 aws_h2_decoder_set_setting_max_frame_size(decoder, settings_array[i].value);
@@ -2966,6 +2979,7 @@ static size_t s_handler_message_overhead(struct aws_channel_handler *handler) {
 static void s_reset_statistics(struct aws_channel_handler *handler) {
     struct aws_h2_connection *connection = handler->impl;
     aws_crt_statistics_http2_channel_reset(&connection->thread_data.stats);
+    connection->thread_data.stats_data_received = false;
     if (aws_hash_table_get_entry_count(&connection->thread_data.active_streams_map) == 0) {
         /* Check the current state */
         connection->thread_data.stats.was_inactive = true;

@@ -202,11 +202,17 @@ struct aws_h2err aws_h2_stream_on_decoder_headers_end(
     enum aws_http_header_block block_type);
 
 struct aws_h2err aws_h2_stream_on_decoder_push_promise(struct aws_h2_stream *stream, uint32_t promised_stream_id);
+/**
+ * Handle the start of a DATA frame. On a stream error, sends RST_STREAM, closes the stream and sets
+ * out_stream_closed to true; the stream may already be destroyed, so the caller must not touch it.
+ * A failed result is a connection error.
+ */
 struct aws_h2err aws_h2_stream_on_decoder_data_begin(
     struct aws_h2_stream *stream,
     uint32_t payload_len,
     uint32_t total_padding_bytes,
-    bool end_stream);
+    bool end_stream,
+    bool *out_stream_closed);
 struct aws_h2err aws_h2_stream_on_decoder_data_i(struct aws_h2_stream *stream, struct aws_byte_cursor data);
 struct aws_h2err aws_h2_stream_on_decoder_window_update(
     struct aws_h2_stream *stream,

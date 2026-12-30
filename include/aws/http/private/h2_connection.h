@@ -135,6 +135,9 @@ struct aws_h2_connection {
 
         /* TODO: Consider adding stream monitor */
         struct aws_crt_statistics_http2_channel stats;
+        /* True if a stream that is still sending received DATA in the current report. Such a report is not paused.
+         * Cleared at each reset. */
+        bool stats_data_received;
 
         /* Start of the current pending-outgoing measurement. Set by aws_h2_connection_push_outgoing_stream() when
          * outgoing_streams_list goes from empty to non-empty, and moved forward at each gather. Only valid while the

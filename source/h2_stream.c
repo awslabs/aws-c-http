@@ -1107,25 +1107,30 @@ struct aws_h2err aws_h2_stream_on_decoder_data_begin(
     struct aws_h2_stream *stream,
     uint32_t payload_len,
     uint32_t total_padding_bytes,
-    bool end_stream) {
+    bool end_stream,
+    bool *out_stream_closed) {
 
     AWS_PRECONDITION_ON_CHANNEL_THREAD(stream);
 
+    *out_stream_closed = false;
+
     struct aws_h2err stream_err = s_check_state_allows_frame_type(stream, AWS_H2_FRAME_T_DATA);
     if (aws_h2err_failed(stream_err)) {
-        return s_send_rst_and_close_stream(stream, stream_err);
+        goto reset_stream;
     }
 
     if (!stream->thread_data.received_main_headers) {
         AWS_H2_STREAM_LOG(ERROR, stream, "Malformed message, received DATA before main HEADERS");
-        return s_send_rst_and_close_stream(stream, aws_h2err_from_h2_code(AWS_HTTP2_ERR_PROTOCOL_ERROR));
+        stream_err = aws_h2err_from_h2_code(AWS_HTTP2_ERR_PROTOCOL_ERROR);
+        goto reset_stream;
     }
 
     if (stream->thread_data.content_length_received) {
         uint64_t data_len = payload_len - total_padding_bytes;
         if (aws_add_u64_checked(
                 stream->thread_data.incoming_data_length, data_len, &stream->thread_data.incoming_data_length)) {
-            return s_send_rst_and_close_stream(stream, aws_h2err_from_aws_code(AWS_ERROR_OVERFLOW_DETECTED));
+            stream_err = aws_h2err_from_aws_code(AWS_ERROR_OVERFLOW_DETECTED);
+            goto reset_stream;
         }
 
         if (stream->thread_data.incoming_data_length > stream->thread_data.incoming_content_length) {
@@ -1136,7 +1141,8 @@ struct aws_h2err aws_h2_stream_on_decoder_data_begin(
                 ". Closing malformed stream",
                 stream->thread_data.incoming_data_length,
                 stream->thread_data.incoming_content_length);
-            return s_send_rst_and_close_stream(stream, aws_h2err_from_h2_code(AWS_HTTP2_ERR_PROTOCOL_ERROR));
+            stream_err = aws_h2err_from_h2_code(AWS_HTTP2_ERR_PROTOCOL_ERROR);
+            goto reset_stream;
         }
     }
 
@@ -1152,7 +1158,8 @@ struct aws_h2err aws_h2_stream_on_decoder_data_begin(
             "DATA length=%" PRIu32 " exceeds flow-control window=%" PRIi32,
             payload_len,
             stream->thread_data.window_size_self);
-        return s_send_rst_and_close_stream(stream, aws_h2err_from_h2_code(AWS_HTTP2_ERR_FLOW_CONTROL_ERROR));
+        stream_err = aws_h2err_from_h2_code(AWS_HTTP2_ERR_FLOW_CONTROL_ERROR);
+        goto reset_stream;
     }
     stream->thread_data.window_size_self -= payload_len;
     if (stream->thread_data.window_size_self == 0) {
@@ -1183,6 +1190,11 @@ struct aws_h2err aws_h2_stream_on_decoder_data_begin(
     }
 
     return AWS_H2ERR_SUCCESS;
+
+reset_stream:
+    /* A stream error closes only this stream, so the result is not failed. The stream may be destroyed. */
+    *out_stream_closed = true;
+    return s_send_rst_and_close_stream(stream, stream_err);
 }
 
 struct aws_h2err aws_h2_stream_on_decoder_data_i(struct aws_h2_stream *stream, struct aws_byte_cursor data) {
