@@ -1,0 +1,5 @@
+{
+  "pr": 599,
+  "type": "fix",
+  "summary": "The connection monitor no longer closes a healthy connection while the application has paused it, such as a stream waiting for manual writes or with its read window left closed. It also no longer closes an HTTP/2 connection right after its first request because of a wrong timestamp."
+}

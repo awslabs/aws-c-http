@@ -737,6 +737,50 @@ static int s_test_http_connection_monitor_below_then_above(struct aws_allocator 
 }
 AWS_TEST_CASE(http_connection_monitor_below_then_above, s_test_http_connection_monitor_below_then_above);
 
+#define PAUSED_TEST_STATS_EVENT(TIMESTAMP_MS, BYTES_READ, PAUSED, EXPECTED_FAILURE_MS)                                 \
+    {                                                                                                                  \
+        .event_type = MTET_STATS,                                                                                      \
+        .timestamp = (TIMESTAMP_MS),                                                                                   \
+        .socket_stats =                                                                                                \
+            {                                                                                                          \
+                .category = AWSCRT_STAT_CAT_SOCKET,                                                                    \
+                .bytes_read = (BYTES_READ),                                                                            \
+            },                                                                                                         \
+        .http_stats =                                                                                                  \
+            {                                                                                                          \
+                .category = AWSCRT_STAT_CAT_HTTP1_CHANNEL,                                                             \
+                .pending_incoming_stream_ms = AWS_TIMESTAMP_MILLIS,                                                    \
+                .current_incoming_stream_id = 1,                                                                       \
+                .was_paused = (PAUSED),                                                                                \
+            },                                                                                                         \
+        .expected_consecutive_failure_time_ms = (EXPECTED_FAILURE_MS),                                                 \
+        .expected_throughput = (BYTES_READ),                                                                           \
+    }
+
+/*
+ * A test where the same stream stays below the threshold, but pauses in the middle. The paused interval is skipped and
+ * resets the failure time, so the connection is not shut down. Without the skip, the failure time would reach 3000 ms
+ * at the fourth sample and exceed the 2 s allowed.
+ */
+static struct http_monitor_test_stats_event s_test_paused_is_skipped_events[] = {
+    /* The first sample is always skipped: no stream was observed before it */
+    PAUSED_TEST_STATS_EVENT(AWS_TIMESTAMP_MILLIS, 500, false, 0),
+    PAUSED_TEST_STATS_EVENT(2 * AWS_TIMESTAMP_MILLIS, 500, false, AWS_TIMESTAMP_MILLIS),
+    PAUSED_TEST_STATS_EVENT(3 * AWS_TIMESTAMP_MILLIS, 0, true, 0),
+    PAUSED_TEST_STATS_EVENT(4 * AWS_TIMESTAMP_MILLIS, 500, false, AWS_TIMESTAMP_MILLIS),
+    PAUSED_TEST_STATS_EVENT(5 * AWS_TIMESTAMP_MILLIS, 500, false, 2 * AWS_TIMESTAMP_MILLIS),
+};
+static int s_test_http_connection_monitor_paused_is_skipped(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    int result = s_do_http_monitoring_test(
+        allocator, &s_test_options, s_test_paused_is_skipped_events, AWS_ARRAY_SIZE(s_test_paused_is_skipped_events));
+    ASSERT_TRUE(result == AWS_OP_SUCCESS);
+
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(http_connection_monitor_paused_is_skipped, s_test_http_connection_monitor_paused_is_skipped);
+
 /*
  * Test that verifies that the failure time is reset when there's no streams
  *
@@ -1518,3 +1562,119 @@ static int s_test_http_stats_multiple_requests_with_gap(struct aws_allocator *al
     return AWS_OP_SUCCESS;
 }
 AWS_TEST_CASE(http_stats_multiple_requests_with_gap, s_test_http_stats_multiple_requests_with_gap);
+
+/* Moves the clock to the next sample and runs the statistics task: gather, the mock's process, then reset */
+static void s_run_stats_sample_at(uint64_t timestamp_ms) {
+    s_clock_value = aws_timestamp_convert(timestamp_ms, AWS_TIMESTAMP_MILLIS, AWS_TIMESTAMP_NANOS, NULL);
+    testing_channel_drain_queued_tasks(&s_test_context.test_channel);
+}
+
+/* A chunked request waiting for its next chunk is paused. The stats report it until the request is fully sent. */
+static int s_test_http_stats_chunked_upload_paused(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    ASSERT_SUCCESS(s_init_monitor_test(allocator, s_aws_crt_statistics_handler_new_http_mock(allocator)));
+    struct mock_http_connection_monitor_impl *monitor_impl = s_test_context.monitor->impl;
+
+    struct http_request_info request_info;
+    AWS_ZERO_STRUCT(request_info);
+    request_info.request = aws_http_message_new_request(allocator);
+    ASSERT_SUCCESS(aws_http_message_set_request_method(request_info.request, aws_byte_cursor_from_c_str("PUT")));
+    ASSERT_SUCCESS(aws_http_message_set_request_path(request_info.request, aws_byte_cursor_from_c_str("/")));
+    struct aws_http_header headers[] = {
+        {
+            .name = aws_byte_cursor_from_c_str("host"),
+            .value = aws_byte_cursor_from_c_str("www.derp.com"),
+        },
+        {
+            .name = aws_byte_cursor_from_c_str("transfer-encoding"),
+            .value = aws_byte_cursor_from_c_str("chunked"),
+        },
+    };
+    ASSERT_SUCCESS(aws_http_message_add_header_array(request_info.request, headers, AWS_ARRAY_SIZE(headers)));
+
+    struct aws_http_make_request_options request_options = {
+        .self_size = sizeof(struct aws_http_make_request_options),
+        .request = request_info.request,
+        .on_complete = s_aws_http_on_stream_complete,
+        .on_response_body = s_aws_http_on_incoming_body,
+        .user_data = (void *)aws_array_list_length(&s_test_context.requests),
+    };
+    request_info.stream = aws_http_connection_make_request(s_test_context.connection, &request_options);
+    ASSERT_NOT_NULL(request_info.stream);
+    ASSERT_SUCCESS(aws_http_stream_activate(request_info.stream));
+    ASSERT_SUCCESS(aws_array_list_push_back(&s_test_context.requests, &request_info));
+
+    /* The headers go out, then the request waits for its first chunk */
+    testing_channel_drain_queued_tasks(&s_test_context.test_channel);
+    s_run_stats_sample_at(AWS_TIMESTAMP_MILLIS);
+    ASSERT_TRUE(monitor_impl->last_seen_stats.was_paused);
+
+    /* Still waiting at the reset, so the next report is paused too */
+    s_run_stats_sample_at(2 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_TRUE(monitor_impl->last_seen_stats.was_paused);
+
+    /* The final chunk completes the request, which then waits for the response with its window open */
+    struct aws_http1_chunk_options final_chunk;
+    AWS_ZERO_STRUCT(final_chunk);
+    ASSERT_SUCCESS(aws_http1_stream_write_chunk(request_info.stream, &final_chunk));
+    testing_channel_drain_queued_tasks(&s_test_context.test_channel);
+    /* The request was waiting for chunks earlier in this report */
+    s_run_stats_sample_at(3 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_TRUE(monitor_impl->last_seen_stats.was_paused);
+    s_run_stats_sample_at(4 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_FALSE(monitor_impl->last_seen_stats.was_paused);
+
+    testing_channel_push_read_str(&s_test_context.test_channel, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    testing_channel_drain_queued_tasks(&s_test_context.test_channel);
+    struct http_request_info *pushed_info = NULL;
+    aws_array_list_get_at_ptr(&s_test_context.requests, (void **)&pushed_info, 0);
+    ASSERT_TRUE(pushed_info->response_completed);
+
+    s_clean_up_monitor_test();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(http_stats_chunked_upload_paused, s_test_http_stats_chunked_upload_paused);
+
+/* A request with a regular body is never paused, while sending, while waiting for or receiving the response, or after
+ * it completes */
+static int s_test_http_stats_not_paused_without_chunked_writes(struct aws_allocator *allocator, void *ctx) {
+    (void)ctx;
+
+    ASSERT_SUCCESS(s_init_monitor_test(allocator, s_aws_crt_statistics_handler_new_http_mock(allocator)));
+    struct mock_http_connection_monitor_impl *monitor_impl = s_test_context.monitor->impl;
+
+    struct test_http_stats_event add_stream_event = {
+        .event_type = MTHSET_ADD_OUTGOING_STREAM,
+        .request_body_size = TICK_BODY_SIZE,
+    };
+    s_add_outgoing_stream(&add_stream_event);
+
+    /* Only part of the body is written before the sample */
+    testing_channel_run_currently_queued_tasks(&s_test_context.test_channel);
+    s_clock_value = aws_timestamp_convert(AWS_TIMESTAMP_MILLIS, AWS_TIMESTAMP_MILLIS, AWS_TIMESTAMP_NANOS, NULL);
+    testing_channel_run_currently_queued_tasks(&s_test_context.test_channel);
+    ASSERT_FALSE(monitor_impl->last_seen_stats.was_paused);
+
+    /* The request is sent and waits for the response */
+    s_run_stats_sample_at(2 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_FALSE(monitor_impl->last_seen_stats.was_paused);
+
+    /* The response is partly received */
+    testing_channel_push_read_str(&s_test_context.test_channel, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nSome");
+    s_run_stats_sample_at(3 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_FALSE(monitor_impl->last_seen_stats.was_paused);
+
+    /* The response completes and the connection has no stream */
+    testing_channel_push_read_str(&s_test_context.test_channel, "thing");
+    s_run_stats_sample_at(4 * AWS_TIMESTAMP_MILLIS);
+    ASSERT_FALSE(monitor_impl->last_seen_stats.was_paused);
+
+    struct http_request_info *request_info = NULL;
+    aws_array_list_get_at_ptr(&s_test_context.requests, (void **)&request_info, 0);
+    ASSERT_TRUE(request_info->response_completed);
+
+    s_clean_up_monitor_test();
+    return AWS_OP_SUCCESS;
+}
+AWS_TEST_CASE(http_stats_not_paused_without_chunked_writes, s_test_http_stats_not_paused_without_chunked_writes);
